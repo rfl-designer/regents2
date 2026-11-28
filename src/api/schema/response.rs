@@ -330,6 +330,14 @@ pub enum ResponseResult {
         workspace_id: String,
         agents: Vec<super::threads::AgentDefinitionInfo>,
     },
+    AgentDefinitionCreated {
+        workspace_id: String,
+        agent: super::threads::AgentDefinitionInfo,
+    },
+    AgentDefinitionRemoved {
+        workspace_id: String,
+        name: String,
+    },
     ChannelCreated {
         workspace_id: String,
         channel: String,

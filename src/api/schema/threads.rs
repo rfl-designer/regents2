@@ -1,7 +1,8 @@
 //! Regents threads and agent definitions: `thread.list`, `thread.get`, `thread.open`,
 //! `thread.resume`,
 //! `thread.accept`, `thread.fork` and
-//! `agent.definition.list` (ADR-0004). `agent.*` without `definition` is
+//! `agent.definition.list`, `agent.definition.create` and
+//! `agent.definition.remove` (ADR-0004). `agent.*` without `definition` is
 //! herdr's family for agent processes in panes.
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,72 @@ cli_params! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub workspace_id: Option<String> => Field::new(None)
             .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
+    }
+}
+
+cli_params! {
+    /// `agent.definition.create`: a structure command (#21), for you or the
+    /// Chief of Staff only.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct AgentDefinitionCreateParams => AgentDefinitionCreateProjection {
+        /// Workspace of the agent: its public ID or the stable ID from
+        /// `workspace.toml`. Absent means the active workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_id: Option<String> => Field::new(None)
+            .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
+        /// The mention target: `[a-z][a-z0-9_-]*`.
+        pub name: String => Field::new(String::new())
+            .input(crate::cli::thread_bindings::agent_name()),
+        /// `claude`, `codex` or `agy`.
+        pub cli: String => Field::new(String::new())
+            .input(crate::cli::thread_bindings::agent_cli()),
+        /// Absent means the default model of the CLI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String> => Field::new(None)
+            .input(crate::cli::projection::optional_text("model", "MODEL").help("Model of the CLI")),
+        /// `shared` (default) or `worktree`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub isolation: Option<String> => Field::new(None)
+            .input(crate::cli::projection::optional_text("isolation", "ISOLATION")
+                .help("Where a thread runs: shared (default) or worktree")),
+        /// `default` (default) or `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval: Option<String> => Field::new(None)
+            .input(crate::cli::projection::optional_text("approval", "APPROVAL")
+                .help("How the CLI asks for permission: default or auto")),
+        /// The instructions of the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub role: Option<String> => Field::new(None)
+            .input(crate::cli::projection::optional_text("role", "TEXT").help("The instructions of the agent")),
+        /// The thread that runs the command, from `REGENTS_THREAD_ID`.
+        /// Absent means you.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_id: Option<String> => Field::new(Option::<String>::None),
+        /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_token: Option<String> => Field::new(Option::<String>::None),
+    }
+}
+
+cli_params! {
+    /// `agent.definition.remove`: a structure command (#21). The Chief of
+    /// Staff cannot be removed.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct AgentDefinitionRemoveParams => AgentDefinitionRemoveProjection {
+        /// Workspace of the agent: its public ID or the stable ID from
+        /// `workspace.toml`. Absent means the active workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_id: Option<String> => Field::new(None)
+            .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
+        pub name: String => Field::new(String::new())
+            .input(crate::cli::thread_bindings::agent_name()),
+        /// The thread that runs the command, from `REGENTS_THREAD_ID`.
+        /// Absent means you.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_id: Option<String> => Field::new(Option::<String>::None),
+        /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_token: Option<String> => Field::new(Option::<String>::None),
     }
 }
 

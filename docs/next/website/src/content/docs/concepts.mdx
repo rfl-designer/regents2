@@ -50,6 +50,12 @@ Agent states are:
 
 Each client tracks which completions it has displayed. Viewing a completion in one client does not clear another client's Done badge. CLI/API statuses use the server's seen state, so they need not match a particular client's badge; both `idle` and `done` mean ready for input.
 
+## Chief of Staff
+
+In Regents, the Chief of Staff is the reserved agent of a workspace. Only you and the Chief of Staff can run structure commands: `regents agent create` and `regents agent remove`, and `regents channel create`, `rename` and `set-default`. The Chief of Staff cannot be removed. When a thread of another agent runs a structure command, the server refuses it and tells the agent to ask the Chief of Staff.
+
+The server identifies a thread by the credential in its environment (`REGENTS_THREAD_ID` and `REGENTS_THREAD_TOKEN`). A command without that credential comes from you. This check prevents mistakes. It is not a security boundary: every agent runs as your user and can edit `.regents/` directly on the filesystem. Do not use it as a sandbox or as isolation between agents.
+
 ## Session
 
 A session is a persistent Herdr server namespace. The default `herdr` command attaches to the default session.

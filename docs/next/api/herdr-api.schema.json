@@ -1479,6 +1479,73 @@
     },
     "request": {
       "$defs": {
+        "AgentDefinitionCreateParams": {
+          "description": "`agent.definition.create`: a structure command (#21), for you or the\nChief of Staff only.",
+          "properties": {
+            "approval": {
+              "description": "`default` (default) or `auto`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cli": {
+              "description": "`claude`, `codex` or `agy`.",
+              "type": "string"
+            },
+            "isolation": {
+              "description": "`shared` (default) or `worktree`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "Absent means the default model of the CLI.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The mention target: `[a-z][a-z0-9_-]*`.",
+              "type": "string"
+            },
+            "role": {
+              "description": "The instructions of the agent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "cli"
+          ],
+          "type": "object"
+        },
         "AgentDefinitionListParams": {
           "properties": {
             "workspace_id": {
@@ -1489,6 +1556,39 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "AgentDefinitionRemoveParams": {
+          "description": "`agent.definition.remove`: a structure command (#21). The Chief of\nStaff cannot be removed.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
           "type": "object"
         },
         "AgentPromptParams": {
@@ -1964,6 +2064,20 @@
               "description": "Name of the new channel: a slug, for example `deploy`.",
               "type": "string"
             },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "workspace_id": {
               "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
               "type": [
@@ -2089,6 +2203,20 @@
               "description": "New channel name (slug).",
               "type": "string"
             },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "workspace_id": {
               "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
               "type": [
@@ -2115,6 +2243,20 @@
             "channel": {
               "description": "Channel name (slug), for example `geral`.",
               "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "workspace_id": {
               "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
@@ -7190,6 +7332,38 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.create",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionCreateParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.remove",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionRemoveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -11872,6 +12046,46 @@
                 "type",
                 "workspace_id",
                 "agents"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "agent": {
+                  "$ref": "#/schemas/success_response/$defs/AgentDefinitionInfo"
+                },
+                "type": {
+                  "const": "agent_definition_created",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "agent"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_definition_removed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "name"
               ],
               "type": "object"
             },

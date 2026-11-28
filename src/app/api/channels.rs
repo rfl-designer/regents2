@@ -78,12 +78,18 @@ impl App {
         }
     }
 
-    /// Sets or removes the default agent of a channel. Who may run it is #21.
+    /// Sets or removes the default agent of a channel.
     fn set_channel_default_agent(
         &mut self,
         params: ChannelSetDefaultParams,
     ) -> Result<ResponseResult, ErrorBody> {
         let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "change the default agent of a channel",
+        )?;
         let channel = channel::open(&state_dir, &params.channel)?;
         let agent = params
             .agent
@@ -108,6 +114,12 @@ impl App {
 
     fn create_channel(&mut self, params: ChannelCreateParams) -> Result<ResponseResult, ErrorBody> {
         let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "create a channel",
+        )?;
         let channel = channel::create(&state_dir, &params.channel)?;
         self.refresh_folder_channels();
         Ok(ResponseResult::ChannelCreated {
@@ -121,6 +133,12 @@ impl App {
     /// and `channel.renamed` tells the running chat views.
     fn rename_channel(&mut self, params: ChannelRenameParams) -> Result<ResponseResult, ErrorBody> {
         let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "rename a channel",
+        )?;
         let folder_id = self.folder_id(index)?;
         let renamed = channel::rename(&state_dir, &params.channel, &params.new_name)?;
         let (from, to) = (params.channel, renamed.name().to_owned());
@@ -504,6 +522,42 @@ impl App {
                 ),
             )),
         }
+    }
+
+    /// Structure commands accept only you (no thread credential) and the
+    /// threads of the Chief of Staff. ADR-0005: this prevents mistakes; it is
+    /// no security boundary, since every agent can edit `.regents/` directly.
+    pub(super) fn require_structure_caller(
+        &self,
+        state_dir: &std::path::Path,
+        thread_id: Option<&str>,
+        thread_token: Option<&str>,
+        action: &str,
+    ) -> Result<(), ErrorBody> {
+        fn present(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|value| !value.is_empty())
+        }
+        let author = self.post_author(state_dir, present(thread_id), present(thread_token))?;
+        if author.kind == AuthorKind::Human {
+            return Ok(());
+        }
+        let agents = agents::list(state_dir);
+        let chief = agents.iter().find(|agent| agent.reserved);
+        if chief.is_some_and(|chief| chief.name == author.id) {
+            return Ok(());
+        }
+        let chief = chief.map_or_else(
+            || "the Chief of Staff".to_owned(),
+            |chief| format!("the Chief of Staff (@{})", chief.name),
+        );
+        Err(error_body(
+            "structure_command_denied",
+            format!(
+                "@{} cannot {action}: only the human user and {chief} change the structure of the \
+                 workspace. Ask {chief} in a channel to do it.",
+                author.id
+            ),
+        ))
     }
 
     fn read_channel_messages(
