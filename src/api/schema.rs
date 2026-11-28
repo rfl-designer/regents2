@@ -164,6 +164,7 @@ operations::define_operations! {
     ChannelOpen(ChannelOpenParams) => "channel.open", true, true;
     ChannelCreate(ChannelCreateParams) => "channel.create", false, false;
     ChannelRename(ChannelRenameParams) => "channel.rename", false, false;
+    ChannelSetDefault(ChannelSetDefaultParams) => "channel.set_default", false, false;
 }
 
 #[cfg(test)]

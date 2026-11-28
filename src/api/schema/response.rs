@@ -333,6 +333,14 @@ pub enum ResponseResult {
         from: String,
         channel: String,
     },
+    /// The default agent of a channel changed. `default_agent` is absent
+    /// when the channel now has none.
+    ChannelDefaultAgentSet {
+        workspace_id: String,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_agent: Option<String>,
+    },
     /// The chat pane of a channel has focus. `opened` is false when the
     /// channel was already open in the workspace layout.
     ChannelOpened {

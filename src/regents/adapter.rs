@@ -194,9 +194,21 @@ pub(crate) fn new_session_id() -> String {
 /// answer. The wiki is never copied into the prompt, only pointed at.
 pub(crate) fn initial_prompt(mention: &Message, recent: &[Message]) -> String {
     let channel = &mention.channel;
+    // No mention: the message came to the default agent of the channel.
+    let (opening, label) = if mention.mentions.is_empty() {
+        (
+            "Você é o agente padrão do canal",
+            "Mensagem sem menção que você recebeu",
+        )
+    } else {
+        (
+            "Você foi mencionado no canal",
+            "Mensagem que mencionou você",
+        )
+    };
     let mut prompt = format!(
-        "Você foi mencionado no canal #{channel} do Regents.\n\n\
-         Mensagem que mencionou você ({}):\n{}\n\n\
+        "{opening} #{channel} do Regents.\n\n\
+         {label} ({}):\n{}\n\n\
          Últimas mensagens do canal #{channel}, da mais antiga para a mais nova:\n",
         author_label(mention),
         mention.body,

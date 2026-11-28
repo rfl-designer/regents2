@@ -172,6 +172,8 @@ fn a_mention_opens_a_hidden_thread_that_ends_done_with_its_session() {
     let fake = FakeClaude::install(&sandbox);
     let _server = sandbox.start_server_with_env(&[fake.path_env()]);
     let folder = add_workspace(&sandbox, "projeto");
+    // Without a default agent, the context messages open no thread (#20).
+    sandbox.cli(&["channel", "set-default", "geral", ""]);
     sandbox.cli(&["channel", "post", "geral", "contexto", "anterior"]);
     sandbox.cli(&["channel", "post", "geral", "outra", "mensagem"]);
 
@@ -394,4 +396,113 @@ fn a_thread_posts_as_its_agent_and_reads_the_channel_history() {
         .collect();
     assert_eq!(bodies, ["@chief olá", "oi"], "{read}");
     fake.finish_turn();
+}
+
+// Ticket #20: the default agent of a channel.
+
+// critério 20.1
+#[test]
+fn in_geral_a_message_without_a_mention_opens_a_thread_of_the_chief_of_staff() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    add_workspace(&sandbox, "projeto");
+
+    let posted = sandbox.cli(&["channel", "post", "geral", "bom", "dia"]);
+
+    assert_eq!(posted["message"].get("mentions"), None, "{posted}");
+    let opened = threads(&sandbox);
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["agent"], "chief");
+    assert_eq!(opened[0]["channel"], "geral");
+    assert_eq!(opened[0]["origin_message_id"], posted["message"]["id"]);
+    let args = fake.wait_for_args();
+    let prompt = args.last().unwrap();
+    assert!(prompt.contains("bom dia"), "{prompt}");
+    assert!(prompt.contains("agente padrão"), "{prompt}");
+}
+
+// critério 20.2
+#[test]
+fn in_a_channel_without_a_default_agent_a_message_without_a_mention_is_only_a_record() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    add_workspace(&sandbox, "projeto");
+    sandbox.cli(&["channel", "create", "deploy"]);
+
+    sandbox.cli(&["channel", "post", "deploy", "só", "registro"]);
+
+    assert_eq!(threads(&sandbox), Vec::<Value>::new());
+    let read = sandbox.cli(&["channel", "read", "deploy"]);
+    let bodies: Vec<&str> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["só registro"]);
+}
+
+// critério 20.3
+#[test]
+fn set_default_changes_the_routing_and_an_empty_agent_removes_the_default_agent() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    add_workspace(&sandbox, "projeto");
+    sandbox.cli(&["channel", "create", "deploy"]);
+
+    let unknown = sandbox.cli_error(&["channel", "set-default", "deploy", "ninguem"]);
+    assert_eq!(unknown["code"], "agent_not_found", "{unknown}");
+    let set = sandbox.cli(&["channel", "set-default", "deploy", "chief"]);
+    assert_eq!(set["type"], "channel_default_agent_set", "{set}");
+    assert_eq!(set["channel"], "deploy");
+    assert_eq!(set["default_agent"], "chief");
+    let routed = sandbox.cli(&["channel", "post", "deploy", "com", "padrão"]);
+
+    let opened = threads(&sandbox);
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["agent"], "chief");
+    assert_eq!(opened[0]["channel"], "deploy");
+    assert_eq!(opened[0]["origin_message_id"], routed["message"]["id"]);
+
+    let removed = sandbox.cli(&["channel", "set-default", "geral", ""]);
+    assert_eq!(removed["type"], "channel_default_agent_set", "{removed}");
+    assert_eq!(removed.get("default_agent"), None, "{removed}");
+    sandbox.cli(&["channel", "post", "geral", "sem", "padrão"]);
+
+    let opened = threads(&sandbox);
+    assert_eq!(opened.len(), 1, "a message opened a thread: {opened:?}");
+    assert_eq!(
+        sandbox.cli(&["channel", "read", "geral"])["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// critério 20.4
+#[test]
+fn a_message_with_a_mention_ignores_the_default_agent() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    fs::write(
+        folder.join(".regents/agents/reviewer.md"),
+        "+++\nname = \"reviewer\"\ncli = \"claude\"\n+++\nVocê revisa código.\n",
+    )
+    .unwrap();
+
+    let posted = sandbox.cli(&["channel", "post", "geral", "@reviewer", "olha", "isto"]);
+
+    assert_eq!(
+        posted["message"]["mentions"],
+        serde_json::json!(["reviewer"])
+    );
+    let opened = threads(&sandbox);
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["agent"], "reviewer");
 }

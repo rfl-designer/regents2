@@ -124,6 +124,14 @@ pub(crate) fn open_or_init(root: &Path) -> io::Result<OpenedFolder> {
         &state_dir.join("agents").join("chief-of-staff.md"),
         CHIEF_OF_STAFF,
     )?;
+    // The Chief of Staff is the default agent of `#geral`.
+    write_if_missing(
+        &state_dir
+            .join("channels")
+            .join("geral")
+            .join(super::channel::CONFIG_FILE),
+        "default_agent = \"chief\"\n",
+    )?;
     let wiki = state_dir.join("wiki");
     write_if_missing(&wiki.join("index.md"), WIKI_INDEX)?;
     write_if_missing(&wiki.join("log.md"), WIKI_LOG)?;
@@ -245,6 +253,7 @@ mod tests {
         for file in [
             "workspace.toml",
             "agents/chief-of-staff.md",
+            "channels/geral/channel.toml",
             "wiki/index.md",
             "wiki/log.md",
             "wiki/SCHEMA.md",
@@ -255,7 +264,7 @@ mod tests {
             std::fs::read_dir(state.join("channels/geral"))
                 .unwrap()
                 .count(),
-            0,
+            1,
             "the channel database belongs to the channel slice"
         );
         assert_eq!(opened.manifest.id.len(), 32);

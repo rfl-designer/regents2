@@ -19,6 +19,10 @@ fn add_workspace(sandbox: &Sandbox, name: &str) -> PathBuf {
     let folder = sandbox.folder(name);
     let added = sandbox.cli(&["workspace", "add", folder.to_str().unwrap()]);
     assert_eq!(added["type"], "workspace_added", "{added}");
+    // These tests post records: without a default agent, `#geral` opens no
+    // thread for a message without a mention (ticket #20).
+    let id = added["workspace"]["workspace_id"].as_str().unwrap();
+    sandbox.cli(&["channel", "set-default", "--workspace", id, "geral", ""]);
     folder
 }
 

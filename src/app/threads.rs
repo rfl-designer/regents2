@@ -118,6 +118,38 @@ impl App {
         self.drain_thread_queue(state_dir);
     }
 
+    /// Admits a thread of `name`, the default agent of the channel of
+    /// `message`, a human message without a mention, then drains the queue.
+    /// A default agent that the workspace no longer has says so in the
+    /// channel.
+    pub(crate) fn open_default_agent_thread(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        message: &Message,
+        agents: &[AgentDefinition],
+        name: &str,
+    ) {
+        match agents.iter().find(|agent| agent.name == name) {
+            Some(agent) => {
+                if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message) {
+                    tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
+                }
+            }
+            None => self.post_system_message(
+                Some(ws_idx),
+                state_dir,
+                &message.channel,
+                None,
+                format!(
+                    "o agente padrão @{name} de #{} não é um agente deste workspace",
+                    message.channel
+                ),
+            ),
+        }
+        self.drain_thread_queue(state_dir);
+    }
+
     /// The admission of a mention of `agent`: a new queued thread, the
     /// mention moves the anchor of its queued thread in the channel, or it
     /// waits for the decision of an active thread of the agent there.
@@ -1380,6 +1412,9 @@ mod tests {
                 json!({"path": path.display().to_string(), "focus": true}),
             );
             assert_eq!(added["result"]["type"], "workspace_added", "{added}");
+            // These tests open threads by mention: without a default agent,
+            // their messages without a mention open none (#20).
+            std::fs::write(path.join(".regents/channels/geral/channel.toml"), "").unwrap();
             let index = self.app.state.active.unwrap();
             (index, path.join(".regents"))
         }
@@ -2091,6 +2126,31 @@ contains = ["FAKE-WORKING"]
         assert_eq!(messages.len(), 2, "{messages:?}");
         assert_eq!(messages[1].body, "postei");
         assert!(!messages[1].captured);
+    }
+
+    // #20: only a human message without a mention goes to the default
+    // agent; the post of an agent there would loop back to itself.
+    #[tokio::test]
+    async fn an_agent_post_without_a_mention_does_not_reach_the_default_agent() {
+        let mut fixture = Fixture::new("default-agent-agent-post");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        std::fs::write(
+            state_dir.join("channels/geral/channel.toml"),
+            "default_agent = \"chief\"\n",
+        )
+        .unwrap();
+        let token = fixture.app.running_threads[&pane_id].token.clone();
+
+        let posted = fixture.thread_post(&workspace_id, &token);
+
+        assert!(posted.get("error").is_none(), "{posted}");
+        assert_eq!(Fixture::records(&state_dir).len(), 1);
+        assert!(threads::registry(&state_dir)
+            .latest_pending_mention("t1")
+            .unwrap()
+            .is_none());
+        assert_eq!(fixture.app.running_threads.len(), 1);
     }
 
     #[tokio::test]
