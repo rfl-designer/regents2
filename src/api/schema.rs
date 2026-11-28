@@ -158,6 +158,7 @@ operations::define_operations! {
     ChannelRead(ChannelReadParams) => "channel.read", false, false;
     ThreadList(ThreadListParams) => "thread.list", false, false;
     ThreadOpen(ThreadOpenParams) => "thread.open", true, true;
+    ThreadGet(ThreadOpenParams) => "thread.get", false, false;
     ThreadAccept(ThreadDecisionParams) => "thread.accept", false, false;
     ThreadFork(ThreadDecisionParams) => "thread.fork", false, false;
     AgentDefinitionList(AgentDefinitionListParams) => "agent.definition.list", false, false;

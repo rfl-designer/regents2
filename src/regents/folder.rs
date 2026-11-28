@@ -12,6 +12,7 @@ pub(crate) const STATE_DIR: &str = ".regents";
 pub(crate) const MANIFEST_FILE: &str = "workspace.toml";
 const DEFAULT_MAX_ACTIVE_THREADS: u32 = 3;
 const DEFAULT_MENTION_DECISION_TIMEOUT_SECONDS: u64 = 300;
+const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 3;
 /// With 0 no thread could ever start, so the queue would never drain.
 const MIN_MAX_ACTIVE_THREADS: u32 = 1;
 
@@ -27,6 +28,14 @@ pub(crate) struct WorkspaceManifest {
     /// decision of the thread; then a new thread takes it (#17).
     #[serde(default = "default_mention_decision_timeout_seconds")]
     pub(crate) mention_decision_timeout_seconds: u64,
+    /// Deepest thread of a delegation chain: a thread that a human opened
+    /// has depth 1 (#18).
+    #[serde(default = "default_max_delegation_depth")]
+    pub(crate) max_delegation_depth: u32,
+}
+
+fn default_max_delegation_depth() -> u32 {
+    DEFAULT_MAX_DELEGATION_DEPTH
 }
 
 fn default_max_active_threads() -> u32 {
@@ -116,6 +125,7 @@ pub(crate) fn open_or_init(root: &Path) -> io::Result<OpenedFolder> {
         name: default_name(root),
         max_active_threads: DEFAULT_MAX_ACTIVE_THREADS,
         mention_decision_timeout_seconds: DEFAULT_MENTION_DECISION_TIMEOUT_SECONDS,
+        max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
     };
     let manifest_toml = toml::to_string(&manifest)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
@@ -313,6 +323,7 @@ mod tests {
                 name: "Projeto".into(),
                 max_active_threads: 7,
                 mention_decision_timeout_seconds: 300,
+                max_delegation_depth: 3,
             }
         );
         let after = files_under(&root);

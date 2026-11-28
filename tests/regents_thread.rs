@@ -18,7 +18,7 @@ use serde_json::Value;
 
 /// A fake `claude` CLI. It records its arguments (NUL separated) and its
 /// PID, prints `saida da thread`, reports `working`, posts the contents of the file `post` to `#geral`
-/// when that file exists, waits for the file `go`, reports `idle` and then
+/// when that file exists (the file `post-<thread id>` first, for one thread), waits for the file `go`, reports `idle` and then
 /// stays alive, as an interactive CLI does. After that post it also posts with
 /// an invalid credential, posts to the workspace named in the file `other`
 /// when that file exists, and reads the channel.
@@ -41,8 +41,10 @@ mv "$out/args.tmp" "$out/args"
 printf '%s' "$$" > "$out/pid"
 echo 'saida da thread'
 '{regents}' pane report-agent "$HERDR_PANE_ID" --source custom:fake-claude --agent claude --state working > /dev/null
-if [ -f "$out/post" ]; then
-  '{regents}' channel post geral "$(cat "$out/post")" > "$out/posted.tmp"
+post="$out/post-$REGENTS_THREAD_ID"
+[ -f "$post" ] || post="$out/post"
+if [ -f "$post" ]; then
+  '{regents}' channel post geral "$(cat "$post")" > "$out/posted.tmp"
   mv "$out/posted.tmp" "$out/posted"
   REGENTS_THREAD_TOKEN=invalida '{regents}' channel post geral "falsa" 2> "$out/refused.tmp"
   mv "$out/refused.tmp" "$out/refused"
@@ -95,6 +97,11 @@ exec sleep 600
     /// Makes the next launch post `body` to `#geral` from inside its thread.
     fn post_from_thread(&self, body: &str) {
         fs::write(self.out.join("post"), body).unwrap();
+    }
+
+    /// Makes the thread `thread_id` post `body` to `#geral`.
+    fn post_from(&self, thread_id: &str, body: &str) {
+        fs::write(self.out.join(format!("post-{thread_id}")), body).unwrap();
     }
 
     /// The JSON output `name` of a command that the fake ran in its thread.
@@ -326,8 +333,10 @@ fn the_thread_registry_survives_a_restart() {
     assert_eq!(threads(&sandbox), before);
 }
 
+// Before #18 no post of a thread opened a thread. Now a thread delegates
+// to another agent, but a mention of its own agent opens nothing.
 #[test]
-fn a_mention_posted_from_a_thread_opens_no_thread() {
+fn a_mention_of_its_own_agent_posted_from_a_thread_opens_no_thread() {
     let sandbox = Sandbox::new();
     let fake = FakeClaude::install(&sandbox);
     fake.post_from_thread("@chief pode continuar");
@@ -505,4 +514,217 @@ fn a_message_with_a_mention_ignores_the_default_agent() {
     let opened = threads(&sandbox);
     assert_eq!(opened.len(), 1, "{opened:?}");
     assert_eq!(opened[0]["agent"], "reviewer");
+}
+
+// Ticket #18: delegation between agents.
+
+fn add_claude_agent(folder: &Path, name: &str) {
+    fs::write(
+        folder.join(format!(".regents/agents/{name}.md")),
+        format!("+++\nname = \"{name}\"\ncli = \"claude\"\n+++\nVocê é {name}.\n"),
+    )
+    .unwrap();
+}
+
+/// The threads of the workspace, oldest first, once there are `count`.
+fn wait_for_threads(sandbox: &Sandbox, count: usize) -> Vec<Value> {
+    let mut last = Vec::new();
+    let reached = wait_until(Duration::from_secs(10), || {
+        last = threads(sandbox);
+        last.len() >= count
+    });
+    assert!(
+        reached,
+        "the workspace did not reach {count} threads: {last:?}"
+    );
+    let mut oldest_first = last;
+    oldest_first.sort_by_key(|thread| thread["id"].as_str().unwrap().to_owned());
+    oldest_first
+}
+
+// critério 18.1
+#[test]
+fn a_mention_posted_by_an_agent_opens_a_thread_of_the_other_agent_at_depth_2() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fake.post_from("t1", "@b faça X");
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "a");
+    add_claude_agent(&folder, "b");
+
+    sandbox.cli(&["channel", "post", "geral", "@a", "olá"]);
+    let from_thread = fake.wait_for_thread_post();
+
+    assert_eq!(
+        from_thread["message"]["origin_thread_id"], "t1",
+        "{from_thread}"
+    );
+    let opened = wait_for_threads(&sandbox, 2);
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    let (opener, delegated) = (&opened[0], &opened[1]);
+    assert_eq!(
+        (&opener["agent"], &opener["depth"]),
+        (&"a".into(), &1.into())
+    );
+    assert_eq!(opener.get("opener_thread_id"), None, "{opener}");
+    assert_eq!(delegated["agent"], "b");
+    assert_eq!(delegated["opener_thread_id"], "t1");
+    assert_eq!(delegated["depth"], 2);
+    assert_eq!(delegated["channel"], "geral");
+    assert_eq!(delegated["origin_message_id"], from_thread["message"]["id"]);
+    fake.finish_turn();
+}
+
+// critério 18.2
+#[test]
+fn thread_get_shows_the_whole_delegation_chain() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fake.post_from("t1", "@b faça X");
+    fake.post_from("t2", "@c faça Y");
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    for name in ["a", "b", "c"] {
+        add_claude_agent(&folder, name);
+    }
+
+    sandbox.cli(&["channel", "post", "geral", "@a", "olá"]);
+    wait_for_threads(&sandbox, 3);
+
+    let got = sandbox.cli(&["thread", "get", "t3"]);
+
+    assert_eq!(got["type"], "thread_info", "{got}");
+    assert_eq!(got["thread"]["id"], "t3");
+    let chain: Vec<(Value, Value, Value)> = got["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| {
+            (
+                thread["id"].clone(),
+                thread["agent"].clone(),
+                thread["depth"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            ("t1".into(), "a".into(), 1.into()),
+            ("t2".into(), "b".into(), 2.into()),
+            ("t3".into(), "c".into(), 3.into()),
+        ]
+    );
+    assert_eq!(got["chain"][2]["opener_thread_id"], "t2");
+    let missing = sandbox.cli_error(&["thread", "get", "t9"]);
+    assert_eq!(missing["code"], "thread_not_found", "{missing}");
+    fake.finish_turn();
+}
+
+// critério 18.3
+#[test]
+fn a_chain_past_the_maximum_depth_opens_no_thread_and_posts_a_system_message() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fake.post_from("t1", "@b faça X");
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "a");
+    add_claude_agent(&folder, "b");
+    let manifest = folder.join(".regents/workspace.toml");
+    let toml = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("max_delegation_depth = 3", "max_delegation_depth = 1");
+    // A rename: the folder check never reads a half-written manifest.
+    let staged = folder.join(".regents/workspace.toml.tmp");
+    fs::write(&staged, toml).unwrap();
+    fs::rename(&staged, &manifest).unwrap();
+
+    sandbox.cli(&["channel", "post", "geral", "@a", "olá"]);
+    fake.wait_for_thread_post();
+
+    let mut system = Vec::new();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            system = sandbox.cli(&["channel", "read", "geral"])["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["author"]["kind"] == "system")
+                .cloned()
+                .collect();
+            !system.is_empty()
+        }),
+        "no system message"
+    );
+    let body = system[0]["body"].as_str().unwrap();
+    assert!(body.contains("max_delegation_depth"), "{body}");
+    assert!(body.contains("profundidade 2"), "{body}");
+    assert_eq!(system[0]["origin_thread_id"], "t1", "{system:?}");
+    let opened = threads(&sandbox);
+    assert_eq!(
+        opened.len(),
+        1,
+        "a chain past the maximum opened a thread: {opened:?}"
+    );
+    assert_eq!(opened[0]["agent"], "a");
+    fake.finish_turn();
+}
+
+// critério 18.3: a ping-pong a -> b -> a -> b, each mention to an agent with
+// an active thread in the channel, opens new threads and stops at the
+// maximum depth. A delegated mention never waits for an active thread (#17).
+#[test]
+fn a_ping_pong_between_two_active_threads_stops_at_the_maximum_depth() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fake.post_from("t1", "@b revise");
+    fake.post_from("t2", "@a corrigido?");
+    fake.post_from("t3", "@b de novo");
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "a");
+    add_claude_agent(&folder, "b");
+
+    sandbox.cli(&["channel", "post", "geral", "@a", "olá"]);
+
+    let opened = wait_for_threads(&sandbox, 3);
+    let chain: Vec<(Value, Value, Value)> = opened
+        .iter()
+        .map(|thread| {
+            (
+                thread["agent"].clone(),
+                thread["depth"].clone(),
+                thread.get("opener_thread_id").cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            ("a".into(), 1.into(), Value::Null),
+            ("b".into(), 2.into(), "t1".into()),
+            ("a".into(), 3.into(), "t2".into()),
+        ]
+    );
+    let mut system = Vec::new();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            system = sandbox.cli(&["channel", "read", "geral"])["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["author"]["kind"] == "system")
+                .cloned()
+                .collect();
+            !system.is_empty()
+        }),
+        "the ping-pong did not stop with a system message"
+    );
+    let body = system[0]["body"].as_str().unwrap();
+    assert!(body.contains("profundidade 4"), "{body}");
+    assert_eq!(system[0]["origin_thread_id"], "t3", "{system:?}");
+    assert_eq!(threads(&sandbox).len(), 3);
+    fake.finish_turn();
 }

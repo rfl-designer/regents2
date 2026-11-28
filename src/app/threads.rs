@@ -89,10 +89,12 @@ pub(crate) fn mention_prompt(channel: &Channel, message: &Message) -> String {
 
 impl App {
     /// Admits one thread for each agent that `message` mentions, except
-    /// `replied_agent`, whose thread the message answers, then drains the
-    /// queue. A thread that cannot be admitted is logged; the message stays
-    /// posted. A message posted from a thread opens none: delegation, with
-    /// its opener and depth limit, is #18.
+    /// `replied_agent`, whose thread the message answers, and the author of
+    /// the message, then drains the queue. A thread that cannot be admitted
+    /// is logged; the message stays posted. A message posted from a thread
+    /// delegates (#18): each new thread records that thread as its opener,
+    /// one level deeper. Past `max_delegation_depth` the message opens no
+    /// thread and says so in the channel.
     pub(crate) fn open_mention_threads(
         &mut self,
         ws_idx: usize,
@@ -101,17 +103,33 @@ impl App {
         agents: &[AgentDefinition],
         replied_agent: Option<&str>,
     ) {
-        if message.mentions.is_empty() || message.origin_thread_id.is_some() {
+        let author = (message.author.kind == AuthorKind::Agent).then_some(&message.author.id);
+        let mentioned: Vec<&AgentDefinition> = message
+            .mentions
+            .iter()
+            .filter(|name| replied_agent != Some(name.as_str()) && author != Some(*name))
+            .filter_map(|name| agents.iter().find(|agent| &agent.name == name))
+            .collect();
+        if mentioned.is_empty() {
             return;
         }
-        for name in &message.mentions {
-            if replied_agent == Some(name.as_str()) {
-                continue;
+        let delegation = match delegation(state_dir, message.origin_thread_id.as_deref()) {
+            Ok(delegation) => delegation,
+            Err(body) => {
+                self.post_system_message(
+                    Some(ws_idx),
+                    state_dir,
+                    &message.channel,
+                    message.origin_thread_id.as_deref(),
+                    body,
+                );
+                return;
             }
-            let Some(agent) = agents.iter().find(|agent| &agent.name == name) else {
-                continue;
-            };
-            if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message) {
+        };
+        for agent in mentioned {
+            if let Err(err) =
+                self.admit_mention(ws_idx, state_dir, agent, message, delegation.clone())
+            {
                 tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
             }
         }
@@ -132,7 +150,7 @@ impl App {
     ) {
         match agents.iter().find(|agent| agent.name == name) {
             Some(agent) => {
-                if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message) {
+                if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message, (None, 1)) {
                     tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
                 }
             }
@@ -153,12 +171,14 @@ impl App {
     /// The admission of a mention of `agent`: a new queued thread, the
     /// mention moves the anchor of its queued thread in the channel, or it
     /// waits for the decision of an active thread of the agent there.
+    /// `(opener, depth)` places a new thread in its delegation chain.
     fn admit_mention(
         &mut self,
         ws_idx: usize,
         state_dir: &Path,
         agent: &AgentDefinition,
         origin: &Message,
+        (opener_thread_id, depth): (Option<String>, u32),
     ) -> Result<(), String> {
         if !adapter::has_thread_adapter(agent.cli) {
             let reason = format!("the {} CLI has no thread adapter yet", agent.cli.as_str());
@@ -177,14 +197,19 @@ impl App {
             origin: ThreadOrigin::Channel,
             channel: Some(origin.channel.clone()),
             origin_message_id: Some(origin.id),
-            opener_thread_id: None,
-            depth: 0,
+            opener_thread_id,
+            depth,
             // Worktree isolation is #24: every thread runs in the folder.
             isolation: Isolation::Shared,
             session_id: Some(adapter::new_session_id()),
         };
         let now = time::OffsetDateTime::now_utc();
-        let decide_by = self.mention_decision_deadline(state_dir, agent.cli, now);
+        // A delegated mention never waits for an active thread: an accept
+        // would absorb it without depth, and two agents could loop (#18).
+        let decide_by = match origin.origin_thread_id {
+            Some(_) => None,
+            None => self.mention_decision_deadline(state_dir, agent.cli, now),
+        };
         let admission = threads::registry(state_dir)
             .admit_mention(thread, decide_by, now)
             .map_err(|err| err.to_string())?;
@@ -498,7 +523,8 @@ impl App {
     /// agent of the answered thread, which a mention in `reply` then does
     /// not open again; `None` means that `reply` is not a threaded reply and
     /// follows the normal routing. A thread that does not resume says why in
-    /// the channel. A post of a thread resumes nothing: delegation is #18.
+    /// the channel. A post of a thread resumes nothing; its mentions
+    /// delegate (#18).
     pub(crate) fn resume_replied_thread(
         &mut self,
         ws_idx: usize,
@@ -1180,6 +1206,34 @@ fn resume_prompt(channel: &Channel, reply: &Message, thread: &threads::ThreadRec
     adapter::resume_prompt(reply, &new)
 }
 
+/// The opener and the depth of a thread that a mention in a post of
+/// `origin_thread_id` opens: no opener and depth 1 for a human post. The
+/// error is the system message of a chain past `max_delegation_depth`.
+fn delegation(
+    state_dir: &Path,
+    origin_thread_id: Option<&str>,
+) -> Result<(Option<String>, u32), String> {
+    let Some(opener_id) = origin_thread_id else {
+        return Ok((None, 1));
+    };
+    let root = state_dir.parent().unwrap_or(state_dir);
+    let max = crate::regents::folder::read_manifest(root)
+        .map(|manifest| manifest.max_delegation_depth)
+        .map_err(|err| format!("a menção de {opener_id} não abriu thread: {err}"))?;
+    let opener = threads::registry(state_dir)
+        .get(opener_id)
+        .map_err(|err| format!("a menção de {opener_id} não abriu thread: {err}"))?;
+    let depth = threads::delegation_depth(opener.as_ref().map(|record| record.depth), max)
+        .map_err(|depth| {
+            format!(
+                "a menção de {opener_id} não abriu thread: a cadeia de delegação chegaria à \
+                 profundidade {depth}, e o máximo deste workspace é {max} \
+                 (max_delegation_depth)"
+            )
+        })?;
+    Ok((opener.map(|record| record.id), depth))
+}
+
 /// The message `id` of `channel`.
 fn read_message(channel: &Channel, id: u64) -> Option<Message> {
     channel
@@ -1263,7 +1317,7 @@ impl App {
                 channel: Some("geral".into()),
                 origin_message_id: Some(1),
                 opener_thread_id: None,
-                depth: 0,
+                depth: 1,
                 isolation: Some(crate::regents::agents::Isolation::Shared),
                 state: ThreadState::Active,
                 end_reason: None,
@@ -1433,7 +1487,7 @@ mod tests {
                         channel: Some("geral".into()),
                         origin_message_id: Some(1),
                         opener_thread_id: None,
-                        depth: 0,
+                        depth: 1,
                         isolation: Isolation::Shared,
                         session_id: Some("sid".into()),
                     },
@@ -3964,7 +4018,7 @@ contains = ["FAKE-WORKING"]
         assert_eq!(records[1].origin_message_id, Some(second));
         assert_eq!(
             (records[1].depth, records[1].opener_thread_id.clone()),
-            (0, None)
+            (1, None)
         );
         let prompt = fixture.running_argv("t2").pop().unwrap();
         assert!(prompt.contains("@chief dois"), "{prompt}");

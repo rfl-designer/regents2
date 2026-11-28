@@ -1,5 +1,5 @@
 //! Thread and agent definition commands (Regents): `thread.list`,
-//! `thread.open`, `thread.accept`, `thread.fork` and `agent.definition.list`.
+//! `thread.get`, `thread.open`, `thread.accept`, `thread.fork` and `agent.definition.list`.
 
 use crate::api::schema::{
     AgentApproval, AgentCliKind, AgentDefinitionInfo, AgentDefinitionListParams, AgentIsolation,
@@ -171,6 +171,34 @@ impl App {
             agent_status,
             ..thread_info(record, pane_id)
         }
+    }
+
+    pub(super) fn handle_thread_get(&mut self, id: String, params: ThreadOpenParams) -> String {
+        match self.get_thread(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    fn get_thread(&mut self, params: ThreadOpenParams) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        let chain: Vec<ThreadInfo> = threads::registry(&state_dir)
+            .chain(params.thread_id.trim())
+            .map_err(|err| error_body(err.code(), err.to_string()))?
+            .into_iter()
+            .map(|record| self.live_thread_info(&state_dir, record))
+            .collect();
+        let thread = chain.last().cloned().ok_or_else(|| {
+            error_body(
+                "thread_not_found",
+                "the workspace has no such thread".to_owned(),
+            )
+        })?;
+        Ok(ResponseResult::ThreadInfo {
+            workspace_id: self.public_workspace_id(index),
+            thread,
+            chain,
+        })
     }
 
     fn list_threads(&mut self, params: ThreadListParams) -> Result<ResponseResult, ErrorBody> {
