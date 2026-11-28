@@ -3,9 +3,10 @@
 //! `agent.definition.list`.
 
 use crate::api::schema::{
-    AgentApproval, AgentCliKind, AgentDefinitionInfo, AgentDefinitionListParams, AgentIsolation,
-    ErrorBody, ResponseResult, ThreadDecisionParams, ThreadInfo, ThreadListParams,
-    ThreadOpenParams, ThreadOriginKind, ThreadState,
+    AgentApproval, AgentCliKind, AgentDefinitionCreateParams, AgentDefinitionInfo,
+    AgentDefinitionListParams, AgentDefinitionRemoveParams, AgentIsolation, ErrorBody,
+    ResponseResult, ThreadDecisionParams, ThreadInfo, ThreadListParams, ThreadOpenParams,
+    ThreadOriginKind, ThreadState,
 };
 use crate::app::threads::ThreadPopupError;
 use crate::app::App;
@@ -40,6 +41,77 @@ impl App {
                         .collect(),
                 },
             ),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    pub(super) fn handle_agent_definition_create(
+        &mut self,
+        id: String,
+        params: AgentDefinitionCreateParams,
+    ) -> String {
+        match self.create_agent_definition(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    fn create_agent_definition(
+        &mut self,
+        params: AgentDefinitionCreateParams,
+    ) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "create an agent",
+        )?;
+        let agent = agents::create(
+            &state_dir,
+            agents::NewAgent {
+                name: params.name.trim(),
+                cli: params.cli.trim(),
+                model: params
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty()),
+                isolation: params.isolation.as_deref().map(str::trim),
+                approval: params.approval.as_deref().map(str::trim),
+                role: params.role.as_deref().unwrap_or_default(),
+            },
+        )
+        .map_err(agent_error)?;
+        Ok(ResponseResult::AgentDefinitionCreated {
+            workspace_id: self.public_workspace_id(index),
+            agent: agent_definition_info(&agent),
+        })
+    }
+
+    pub(super) fn handle_agent_definition_remove(
+        &mut self,
+        id: String,
+        params: AgentDefinitionRemoveParams,
+    ) -> String {
+        let removed = self
+            .folder_state_dir(params.workspace_id)
+            .and_then(|(index, state_dir)| {
+                self.require_structure_caller(
+                    &state_dir,
+                    params.thread_id.as_deref(),
+                    params.thread_token.as_deref(),
+                    "remove an agent",
+                )?;
+                let name = params.name.trim();
+                agents::remove(&state_dir, name).map_err(agent_error)?;
+                Ok(ResponseResult::AgentDefinitionRemoved {
+                    workspace_id: self.public_workspace_id(index),
+                    name: name.to_owned(),
+                })
+            });
+        match removed {
+            Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }
     }
@@ -296,4 +368,11 @@ fn isolation_kind(isolation: Isolation) -> AgentIsolation {
         Isolation::Shared => AgentIsolation::Shared,
         Isolation::Worktree => AgentIsolation::Worktree,
     }
+}
+
+fn agent_error(err: agents::AgentError) -> ErrorBody {
+    if let agents::AgentError::Storage(message) = &err {
+        tracing::warn!(%message, "agent storage error");
+    }
+    error_body(err.code(), err.to_string())
 }

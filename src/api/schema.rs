@@ -167,6 +167,8 @@ operations::define_operations! {
     ChannelCreate(ChannelCreateParams) => "channel.create", false, false;
     ChannelRename(ChannelRenameParams) => "channel.rename", false, false;
     ChannelSetDefault(ChannelSetDefaultParams) => "channel.set_default", false, false;
+    AgentDefinitionCreate(AgentDefinitionCreateParams) => "agent.definition.create", false, false;
+    AgentDefinitionRemove(AgentDefinitionRemoveParams) => "agent.definition.remove", false, false;
 }
 
 #[cfg(test)]

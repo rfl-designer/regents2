@@ -176,10 +176,15 @@ pub(crate) fn command() -> Command {
 pub(crate) fn request(args: &[String]) -> Result<Request, ParseError> {
     let cwd = std::env::current_dir().map_err(ParseError::Io)?;
     let mut request = request_in(args, &cwd)?;
-    if let Method::ChannelPost(params) = &mut request.method {
-        params.origin_thread_id = env_value(crate::regents::THREAD_ID_ENV_VAR);
-        params.thread_token = env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
-    }
+    let (thread_id, thread_token) = match &mut request.method {
+        Method::ChannelPost(params) => (&mut params.origin_thread_id, &mut params.thread_token),
+        Method::ChannelCreate(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::ChannelRename(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::ChannelSetDefault(params) => (&mut params.thread_id, &mut params.thread_token),
+        _ => return Ok(request),
+    };
+    *thread_id = env_value(crate::regents::THREAD_ID_ENV_VAR);
+    *thread_token = env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
     Ok(request)
 }
 

@@ -19,7 +19,9 @@ use serde_json::Value;
 /// A fake `claude` CLI. It records its arguments (NUL separated) and its
 /// PID, prints `saida da thread`, reports `working`, posts the contents of the file `post` to `#geral`
 /// when that file exists (the file `post-<thread id>` first, for one thread), waits for the file `go`, reports `idle` and then
-/// stays alive, as an interactive CLI does. After that post it also posts with
+/// stays alive, as an interactive CLI does. Before that, the thread
+/// `<id>` runs `channel create` with the contents of the file `create-<id>`
+/// when that file exists, and writes the JSON output to `created`. After that post it also posts with
 /// an invalid credential, posts to the workspace named in the file `other`
 /// when that file exists, and reads the channel.
 struct FakeClaude {
@@ -41,6 +43,11 @@ mv "$out/args.tmp" "$out/args"
 printf '%s' "$$" > "$out/pid"
 echo 'saida da thread'
 '{regents}' pane report-agent "$HERDR_PANE_ID" --source custom:fake-claude --agent claude --state working > /dev/null
+create="$out/create-$REGENTS_THREAD_ID"
+if [ -f "$create" ]; then
+  '{regents}' channel create "$(cat "$create")" > "$out/created.tmp" 2>&1
+  mv "$out/created.tmp" "$out/created"
+fi
 post="$out/post-$REGENTS_THREAD_ID"
 [ -f "$post" ] || post="$out/post"
 if [ -f "$post" ]; then
@@ -912,4 +919,128 @@ fn a_threaded_reply_to_a_message_of_an_interrupted_thread_resumes_it() {
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["state"], "active");
     assert_eq!(listed[0]["turn"], 1);
+}
+
+// Ticket #21: agent management and the privileges of the Chief of Staff.
+
+// critério 21.1
+#[test]
+fn a_human_creates_an_agent_and_agent_list_shows_it() {
+    let sandbox = Sandbox::new();
+    let _server = sandbox.start_server();
+    add_workspace(&sandbox, "projeto");
+
+    let created = sandbox.cli(&[
+        "agent",
+        "create",
+        "reviewer",
+        "--cli",
+        "codex",
+        "--model",
+        "gpt-5",
+        "--role",
+        "Você revisa código.",
+    ]);
+
+    assert_eq!(created["type"], "agent_definition_created", "{created}");
+    let listed = sandbox.cli(&["agent", "list"]);
+    let reviewer = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == "reviewer")
+        .unwrap_or_else(|| panic!("no reviewer in {listed}"))
+        .clone();
+    assert_eq!(reviewer["cli"], "codex");
+    assert_eq!(reviewer["model"], "gpt-5");
+    assert_eq!(reviewer["reserved"], false);
+}
+
+// critério 21.2
+#[test]
+fn a_thread_of_the_chief_of_staff_creates_a_channel() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fs::write(fake.out.join("create-t1"), "deploy").unwrap();
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    add_workspace(&sandbox, "projeto");
+
+    // `#geral` routes a message without a mention to the Chief of Staff.
+    sandbox.cli(&["channel", "post", "geral", "crie o canal deploy"]);
+    let created = fake.wait_for_output("created");
+
+    assert_eq!(created["result"]["type"], "channel_created", "{created}");
+    assert_eq!(created["result"]["channel"], "deploy");
+    assert_eq!(threads(&sandbox)[0]["agent"], "chief");
+    let read = sandbox.cli(&["channel", "read", "deploy"]);
+    assert_eq!(read["type"], "channel_messages", "{read}");
+    fake.finish_turn();
+}
+
+// critério 21.3
+#[test]
+fn a_thread_of_a_common_agent_that_creates_a_channel_is_told_to_ask_the_chief_of_staff() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fs::write(fake.out.join("create-t1"), "deploy").unwrap();
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "reviewer");
+
+    sandbox.cli(&[
+        "channel",
+        "post",
+        "geral",
+        "@reviewer",
+        "crie o canal deploy",
+    ]);
+    let refused = fake.wait_for_output("created");
+
+    assert_eq!(
+        refused["error"]["code"], "structure_command_denied",
+        "{refused}"
+    );
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Ask the Chief of Staff (@chief)"),
+        "{message}"
+    );
+    // The agent reads the message: "you" would name the agent itself.
+    assert!(
+        message.contains("only the human user and the Chief of Staff (@chief)"),
+        "{message}"
+    );
+    assert_eq!(
+        sandbox.cli_error(&["channel", "read", "deploy"])["code"],
+        "channel_not_found"
+    );
+    fake.finish_turn();
+}
+
+// critério 21.4
+#[test]
+fn removing_the_chief_of_staff_is_refused() {
+    let sandbox = Sandbox::new();
+    let _server = sandbox.start_server();
+    add_workspace(&sandbox, "projeto");
+
+    let refused = sandbox.cli_error(&["agent", "remove", "chief"]);
+
+    assert_eq!(refused["code"], "agent_reserved", "{refused}");
+    let listed = sandbox.cli(&["agent", "list"]);
+    assert_eq!(listed["agents"][0]["name"], "chief", "{listed}");
+}
+
+// critério 21.5
+#[test]
+fn the_user_docs_say_that_the_chief_of_staff_check_is_no_security_boundary() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/next/website/src/content/docs");
+    let concepts = fs::read_to_string(root.join("concepts.mdx")).unwrap();
+
+    assert!(
+        concepts.contains("## Chief of Staff")
+            && concepts.contains("not a security boundary")
+            && concepts.contains("REGENTS_THREAD_TOKEN"),
+        "concepts.mdx must document the limit of the Chief of Staff check"
+    );
 }
