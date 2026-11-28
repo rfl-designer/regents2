@@ -229,17 +229,27 @@ pub(crate) fn initial_prompt(mention: &Message, recent: &[Message]) -> String {
     prompt
 }
 
-/// The prompt of a resumed thread: the threaded reply and the channel
-/// messages posted since the previous turn started (`new`, oldest first).
-/// The session already has the older context.
+/// The prompt of a resumed thread: the threaded reply, or the system
+/// message of a `thread resume` (#19), and the channel messages posted
+/// since the previous turn started (`new`, oldest first). The session
+/// already has the older context.
 pub(crate) fn resume_prompt(reply: &Message, new: &[Message]) -> String {
     let channel = &reply.channel;
+    let opening = if reply.author.kind == AuthorKind::System {
+        format!(
+            "O Regents reiniciou e interrompeu o seu último turno no canal #{channel}. \
+             Alguém retomou esta thread: continue o trabalho do turno interrompido.\n\n"
+        )
+    } else {
+        format!(
+            "Responderam a uma mensagem sua no canal #{channel} do Regents.\n\n\
+             Resposta ({}):\n{}\n\n",
+            author_label(reply),
+            reply.body,
+        )
+    };
     let mut prompt = format!(
-        "Responderam a uma mensagem sua no canal #{channel} do Regents.\n\n\
-         Resposta ({}):\n{}\n\n\
-         Mensagens novas do canal #{channel} desde o seu último turno, da mais antiga para a mais nova:\n",
-        author_label(reply),
-        reply.body,
+        "{opening}Mensagens novas do canal #{channel} desde o seu último turno, da mais antiga para a mais nova:\n"
     );
     for message in new {
         prompt.push_str(&format!(

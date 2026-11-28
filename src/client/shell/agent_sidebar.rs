@@ -103,7 +103,21 @@ pub(super) fn render_agent_panel(
             PanelRow::Thread(row) => {
                 hits.threads
                     .push((rect, row.workspace_id.clone(), row.thread_id.clone()));
-                render_thread_row(buffer, rect, row, config);
+                let state_x = render_thread_row(buffer, rect, row, config);
+                // Regents (#19): an interrupted thread resumes only by an
+                // explicit action, this one or `thread resume`.
+                if row.interrupted && state_x < rect.right() {
+                    let action = Rect {
+                        x: state_x,
+                        width: (row.state_text.chars().count() as u16).min(rect.right() - state_x),
+                        ..rect
+                    };
+                    hits.thread_resumes.push((
+                        action,
+                        row.workspace_id.clone(),
+                        row.thread_id.clone(),
+                    ));
+                }
             }
             PanelRow::QueueAwaitsApproval => put_text(
                 buffer,
@@ -134,6 +148,7 @@ pub(super) enum PanelRow {
 pub(super) struct ThreadRow {
     workspace_id: String,
     thread_id: String,
+    interrupted: bool,
     agent: String,
     status: crate::api::schema::AgentStatus,
     state_text: std::borrow::Cow<'static, str>,
@@ -188,7 +203,9 @@ pub(super) fn thread_rows(snapshot: &ClientShellSnapshot) -> Vec<PanelRow> {
                 }
                 ThreadState::Done => (AgentStatus::Done, "done"),
                 ThreadState::Queued => (AgentStatus::Unknown, "queued"),
-                ThreadState::Interrupted => (AgentStatus::Unknown, "interrupted"),
+                // The resume action takes the place of the state: it fits the
+                // default sidebar width.
+                ThreadState::Interrupted => (AgentStatus::Unknown, "resume"),
                 ThreadState::Failed => (AgentStatus::Unknown, "failed"),
                 ThreadState::Unknown => (AgentStatus::Unknown, "unknown"),
             };
@@ -201,6 +218,7 @@ pub(super) fn thread_rows(snapshot: &ClientShellSnapshot) -> Vec<PanelRow> {
             rows.push(PanelRow::Thread(ThreadRow {
                 workspace_id: workspace.workspace_id.clone(),
                 thread_id: thread.id.clone(),
+                interrupted: thread.state == ThreadState::Interrupted,
                 agent: thread.agent.clone(),
                 status,
                 state_text,
@@ -210,7 +228,13 @@ pub(super) fn thread_rows(snapshot: &ClientShellSnapshot) -> Vec<PanelRow> {
     rows
 }
 
-fn render_thread_row(buffer: &mut Buffer, rect: Rect, row: &ThreadRow, config: &ClientShellConfig) {
+/// Returns the column where the state text starts.
+fn render_thread_row(
+    buffer: &mut Buffer,
+    rect: Rect,
+    row: &ThreadRow,
+    config: &ClientShellConfig,
+) -> u16 {
     let palette = &config.palette;
     let color = status_color(row.status, palette);
     // A thread that waits for an approval stands out: it needs the user.
@@ -218,6 +242,8 @@ fn render_thread_row(buffer: &mut Buffer, rect: Rect, row: &ThreadRow, config: &
     let agent_color = if blocked { color } else { palette.subtext0 };
     let state_style = if blocked {
         Style::default().fg(color).add_modifier(Modifier::BOLD)
+    } else if row.interrupted {
+        Style::default().fg(palette.accent)
     } else {
         Style::default().fg(color)
     };
@@ -239,7 +265,13 @@ fn render_thread_row(buffer: &mut Buffer, rect: Rect, row: &ThreadRow, config: &
         ),
         ratatui::text::Span::styled(row.state_text.clone(), state_style),
     ];
+    let before_state: usize = spans[..spans.len() - 1]
+        .iter()
+        .map(|span| span.width())
+        .sum();
     Paragraph::new(Line::from(spans)).render(rect, buffer);
+    rect.x
+        .saturating_add(u16::try_from(before_state).unwrap_or(u16::MAX))
 }
 
 pub(super) fn render_agent_panel_header(

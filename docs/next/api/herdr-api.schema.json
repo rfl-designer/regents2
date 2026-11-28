@@ -7066,6 +7066,22 @@
         {
           "properties": {
             "method": {
+              "const": "thread.resume",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "thread.accept",
               "type": "string"
             },

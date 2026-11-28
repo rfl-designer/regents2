@@ -728,3 +728,188 @@ fn a_ping_pong_between_two_active_threads_stops_at_the_maximum_depth() {
     assert_eq!(threads(&sandbox).len(), 3);
     fake.finish_turn();
 }
+
+/// Restart (#19): a thread whose CLI runs, an `@chief` mention of
+/// `#geral`, when the server stops. The new server has interrupted it.
+/// The result is the new server, the thread, and its CLI arguments.
+fn interrupted_thread(
+    sandbox: &Sandbox,
+    fake: &FakeClaude,
+) -> (regents_support::SpawnedServer, Value, Vec<String>) {
+    let server = sandbox.start_server_with_env(&[fake.path_env()]);
+    add_workspace(sandbox, "projeto");
+    sandbox.cli(&["channel", "post", "geral", "@chief", "olá"]);
+    let args = fake.wait_for_args();
+    if fake.out.join("post").exists() {
+        // The read is the last command after the post of the thread.
+        fake.wait_for_output("read");
+    }
+    sandbox.stop_server(server);
+    fs::remove_file(fake.out.join("args")).unwrap();
+
+    let server = sandbox.start_server_with_env(&[fake.path_env()]);
+
+    let thread = wait_for_thread_state(sandbox, "interrupted")[0].clone();
+    (server, thread, args)
+}
+
+/// Bodies of the system messages of `#geral`.
+fn system_bodies(sandbox: &Sandbox) -> Vec<String> {
+    sandbox.cli(&["channel", "read", "geral"])["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["author"]["kind"] == "system")
+        .map(|message| message["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A claude transcript of `session`, so the CLI can resume it.
+fn write_transcript(sandbox: &Sandbox, session: &str) {
+    let project = sandbox.base.join("home/.claude/projects/-projeto");
+    fs::create_dir_all(&project).unwrap();
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/regents/claude-2.1.332/one-turn.jsonl"
+    );
+    fs::copy(fixture, project.join(format!("{session}.jsonl"))).unwrap();
+}
+
+// critério 19.1
+#[test]
+fn an_active_thread_is_interrupted_by_a_restart_with_a_system_message() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+
+    let (_server, thread, _) = interrupted_thread(&sandbox, &fake);
+
+    assert_eq!(thread["id"], "t1");
+    assert_eq!(thread["end_reason"], "the server that ran it stopped");
+    assert_eq!(
+        system_bodies(&sandbox),
+        ["a thread de @chief foi interrompida: the server that ran it stopped"]
+    );
+}
+
+// critério 19.2
+#[test]
+fn thread_resume_returns_an_interrupted_thread_to_active_with_its_session() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let (_server, _, first) = interrupted_thread(&sandbox, &fake);
+    let session = flag_value(&first, "--session-id").to_owned();
+    write_transcript(&sandbox, &session);
+
+    let resumed = sandbox.cli(&["thread", "resume", "t1"]);
+
+    assert_eq!(resumed["thread"]["id"], "t1", "{resumed}");
+    assert_eq!(resumed["thread"]["state"], "active", "{resumed}");
+    assert_eq!(resumed["thread"]["session_id"], session.as_str());
+    assert_eq!(resumed["thread"]["turn"], 1);
+    let args = fake.wait_for_args();
+    assert_eq!(args[..2], ["--resume", session.as_str()], "{args:?}");
+    assert!(
+        args.last().unwrap().contains("interrompeu"),
+        "{:?}",
+        args.last()
+    );
+    assert_eq!(
+        system_bodies(&sandbox).last().map(String::as_str),
+        Some("a thread t1 de @chief foi retomada")
+    );
+    assert_eq!(threads(&sandbox).len(), 1, "no new thread");
+    let again = sandbox.cli_error(&["thread", "resume", "t1"]);
+    assert_eq!(again["code"], "thread_not_interrupted", "{again}");
+}
+
+// critério 19.3
+#[test]
+fn no_interrupted_thread_resumes_without_an_explicit_action() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let (server, _, first) = interrupted_thread(&sandbox, &fake);
+    write_transcript(&sandbox, flag_value(&first, "--session-id"));
+
+    // A loose mention of its agent opens a new thread, and another restart
+    // resumes nothing.
+    sandbox.cli(&["channel", "post", "geral", "@chief", "outra"]);
+    let args = fake.wait_for_args();
+    assert_eq!(args[0], "--session-id", "{args:?}");
+    sandbox.stop_server(server);
+    fs::remove_file(fake.out.join("args")).unwrap();
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let mut listed = Vec::new();
+    assert!(wait_until(Duration::from_secs(10), || {
+        listed = threads(&sandbox);
+        listed.iter().all(|thread| thread["state"] == "interrupted")
+    }));
+
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!fake.out.join("args").exists(), "a CLI started");
+    assert!(
+        threads(&sandbox)
+            .iter()
+            .all(|thread| thread["state"] == "interrupted"),
+        "{listed:?}"
+    );
+}
+
+// critério 19.4
+#[test]
+fn the_queue_survives_a_restart_and_runs_after_it() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "a");
+    add_claude_agent(&folder, "b");
+    let manifest = folder.join(".regents/workspace.toml");
+    let limited = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("max_active_threads = 3", "max_active_threads = 1");
+    fs::write(&manifest, limited).unwrap();
+    sandbox.cli(&["channel", "post", "geral", "@a", "um"]);
+    fake.wait_for_args();
+    sandbox.cli(&["channel", "post", "geral", "@b", "dois"]);
+    let before = wait_for_threads(&sandbox, 2);
+    assert_eq!(before[1]["state"], "queued", "{before:?}");
+    sandbox.stop_server(server);
+    fs::remove_file(fake.out.join("args")).unwrap();
+
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+
+    let args = fake.wait_for_args();
+    assert!(args.last().unwrap().contains("dois"), "{args:?}");
+    let after = wait_for_threads(&sandbox, 2);
+    assert_eq!(
+        (&after[0]["state"], &after[1]["state"]),
+        (&"interrupted".into(), &"active".into()),
+        "{after:?}"
+    );
+    assert_eq!(after[1]["session_id"], before[1]["session_id"]);
+}
+
+// critério 19.5
+#[test]
+fn a_threaded_reply_to_a_message_of_an_interrupted_thread_resumes_it() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fake.post_from_thread("primeira parte");
+    let (_server, _, first) = interrupted_thread(&sandbox, &fake);
+    let session = flag_value(&first, "--session-id").to_owned();
+    write_transcript(&sandbox, &session);
+    let posted = fake.wait_for_thread_post();
+    let id = posted["message"]["id"].to_string();
+
+    sandbox.cli(&["channel", "post", "--reply-to", &id, "geral", "continue"]);
+
+    let args = fake.wait_for_args();
+    assert_eq!(args[..2], ["--resume", session.as_str()], "{args:?}");
+    assert!(args.last().unwrap().contains("continue"), "{args:?}");
+    let listed = threads(&sandbox);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["state"], "active");
+    assert_eq!(listed[0]["turn"], 1);
+}

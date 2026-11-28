@@ -506,8 +506,9 @@ impl ThreadRegistry {
 
     /// Compare-and-set of the admission of a resume: the thread `id` enters
     /// the queue for its next turn, started by the message `message_id`,
-    /// only when it is still done in the turn `turn`. `None` when another
-    /// writer changed it first.
+    /// only when it is still done or interrupted in the turn `turn`. `None`
+    /// when another writer changed it first. An interrupted thread keeps
+    /// its `end_reason` in the queue, so `undo_resume` can restore it.
     pub(crate) fn admit_resume(
         &self,
         id: &str,
@@ -520,16 +521,10 @@ impl ThreadRegistry {
         let connection = store::open_writable(&self.path, &SCHEMA)?;
         let changed = connection.execute(
             "UPDATE threads
-             SET state = 'queued', end_reason = NULL, queued_message_id = ?1, updated_at = ?2,
+             SET state = 'queued', queued_message_id = ?1, updated_at = ?2,
                  queue_seq = (SELECT coalesce(max(queue_seq), 0) + 1 FROM threads)
-             WHERE id = ?3 AND state = ?4 AND turn = ?5",
-            params![
-                sql_message_id(message_id)?,
-                now,
-                row,
-                ThreadState::Done.as_str(),
-                turn
-            ],
+             WHERE id = ?3 AND state IN ('done', 'interrupted') AND turn = ?4",
+            params![sql_message_id(message_id)?, now, row, turn],
         )?;
         drop(connection);
         if changed == 0 {
@@ -682,8 +677,8 @@ impl ThreadRegistry {
     }
 
     /// Undoes the resume of `previous`, the thread as it was queued, whose
-    /// CLI did not start: the thread is done again in its previous turn, so
-    /// the next reply resumes it.
+    /// CLI did not start: the thread is done, or interrupted when it has an
+    /// `end_reason`, again in its previous turn, so the next resume can go.
     pub(crate) fn undo_resume(
         &self,
         previous: &ThreadRecord,
@@ -694,16 +689,21 @@ impl ThreadRegistry {
         let anchor = previous.turn_message_id.map(sql_message_id).transpose()?;
         let connection = store::open_writable(&self.path, &SCHEMA)?;
         connection.execute(
-            "UPDATE threads SET state = ?1, turn = ?2, turn_message_id = ?3, updated_at = ?4
+            "UPDATE threads SET state = ?1, turn = ?2, turn_message_id = ?3, updated_at = ?4,
+                 end_reason = ?8
              WHERE id = ?5 AND state = ?6 AND turn = ?7",
             params![
-                ThreadState::Done.as_str(),
+                match previous.end_reason {
+                    Some(_) => ThreadState::Interrupted.as_str(),
+                    None => ThreadState::Done.as_str(),
+                },
                 previous.turn,
                 anchor,
                 now,
                 row,
                 ThreadState::Active.as_str(),
                 previous.turn + 1,
+                previous.end_reason,
             ],
         )?;
         Ok(())
@@ -1271,6 +1271,36 @@ mod tests {
         let undone = registry.get(&created.id).unwrap().unwrap();
         assert_eq!(undone.state, ThreadState::Done);
         assert_eq!((undone.turn, undone.turn_message_id), (0, Some(1)));
+    }
+
+    // critério 19.2: an interrupted turn resumes through the queue, and an
+    // undone resume leaves it interrupted with its reason.
+    #[test]
+    fn an_interrupted_thread_resumes_once_and_an_undo_keeps_it_interrupted() {
+        let folder = TempFolder::new("threads-resume-interrupted");
+        let registry = registry(&folder.0);
+        let created = registry.create(mention("chief", 1), at(0)).unwrap();
+        assert!(registry.interrupt(&created.id, "parou", at(1)).unwrap());
+
+        let queued = registry
+            .admit_resume(&created.id, 0, 4, at(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.state, ThreadState::Queued);
+        assert_eq!(
+            registry.admit_resume(&created.id, 0, 5, at(3)).unwrap(),
+            None
+        );
+        let (before, resumed) = registry.promote_next(1, at(4)).unwrap().unwrap();
+        assert_eq!((resumed.state, resumed.turn), (ThreadState::Active, 1));
+        assert_eq!(resumed.end_reason, None);
+        assert_eq!(resumed.session_id, created.session_id);
+
+        registry.undo_resume(&before, at(5)).unwrap();
+        let undone = registry.get(&created.id).unwrap().unwrap();
+        assert_eq!(undone.state, ThreadState::Interrupted);
+        assert_eq!(undone.end_reason.as_deref(), Some("parou"));
+        assert_eq!(undone.turn, 0);
     }
 
     #[test]
