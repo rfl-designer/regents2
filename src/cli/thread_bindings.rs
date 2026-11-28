@@ -19,13 +19,20 @@ use super::projection::{self, Input, Leaf, ParseError};
 /// `thread output`: the command that the popup of an ended thread runs.
 pub(crate) const OUTPUT_COMMAND: &str = "output";
 
-const THREAD_LEAVES: [Leaf; 4] = [
+const THREAD_LEAVES: [Leaf; 5] = [
     Leaf {
         name: "list",
         about: "List the threads of the workspace",
         id: "cli:thread:list",
         arguments: ThreadListProjection::arguments,
         method: |matches| ThreadListProjection::from_matches(matches).map(Method::ThreadList),
+    },
+    Leaf {
+        name: "get",
+        about: "Show a thread and its delegation chain",
+        id: "cli:thread:get",
+        arguments: ThreadOpenProjection::arguments,
+        method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadGet),
     },
     Leaf {
         name: "open",
@@ -179,7 +186,7 @@ pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
 fn with_folder_workspace(mut request: Request, cwd: &Path) -> Result<Request, ParseError> {
     let workspace_id = match &mut request.method {
         Method::ThreadList(params) => &mut params.workspace_id,
-        Method::ThreadOpen(params) => &mut params.workspace_id,
+        Method::ThreadOpen(params) | Method::ThreadGet(params) => &mut params.workspace_id,
         Method::ThreadAccept(params) | Method::ThreadFork(params) => &mut params.workspace_id,
         Method::AgentDefinitionList(params) => &mut params.workspace_id,
         _ => return Ok(request),

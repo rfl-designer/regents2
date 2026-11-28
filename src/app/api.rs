@@ -1292,6 +1292,9 @@ impl App {
             Method::ThreadOpen(params) => {
                 return self.handle_thread_open(request.id, params);
             }
+            Method::ThreadGet(params) => {
+                return self.handle_thread_get(request.id, params);
+            }
             Method::ThreadAccept(params) => {
                 return self.handle_thread_decision(
                     request.id,

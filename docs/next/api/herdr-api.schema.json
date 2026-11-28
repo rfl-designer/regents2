@@ -7050,6 +7050,22 @@
         {
           "properties": {
             "method": {
+              "const": "thread.get",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "thread.accept",
               "type": "string"
             },
@@ -11793,6 +11809,34 @@
               "type": "object"
             },
             {
+              "description": "`thread.get`: the thread and its delegation chain (#18), from the\nthread that a human opened to `thread` itself.",
+              "properties": {
+                "chain": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/ThreadInfo"
+                  },
+                  "type": "array"
+                },
+                "thread": {
+                  "$ref": "#/schemas/success_response/$defs/ThreadInfo"
+                },
+                "type": {
+                  "const": "thread_info",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "thread",
+                "chain"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "agents": {
                   "items": {
@@ -12143,7 +12187,7 @@
             },
             "depth": {
               "default": 0,
-              "description": "Length of the delegation chain before this thread: 0 when a human\nopened it.",
+              "description": "Place of the thread in its delegation chain: 1 when a human opened\nit, one more than `opener_thread_id` when its agent did. Servers\nbefore #18 report 0 for a thread that a human opened.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"

@@ -319,6 +319,13 @@ pub enum ResponseResult {
         workspace_id: String,
         threads: Vec<super::threads::ThreadInfo>,
     },
+    /// `thread.get`: the thread and its delegation chain (#18), from the
+    /// thread that a human opened to `thread` itself.
+    ThreadInfo {
+        workspace_id: String,
+        thread: super::threads::ThreadInfo,
+        chain: Vec<super::threads::ThreadInfo>,
+    },
     AgentDefinitionList {
         workspace_id: String,
         agents: Vec<super::threads::AgentDefinitionInfo>,

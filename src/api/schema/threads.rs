@@ -1,4 +1,4 @@
-//! Regents threads and agent definitions: `thread.list`, `thread.open`,
+//! Regents threads and agent definitions: `thread.list`, `thread.get`, `thread.open`,
 //! `thread.accept`, `thread.fork` and
 //! `agent.definition.list` (ADR-0004). `agent.*` without `definition` is
 //! herdr's family for agent processes in panes.
@@ -116,8 +116,9 @@ pub struct ThreadInfo {
     /// Thread whose agent mentioned this agent. Absent when a human did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opener_thread_id: Option<String>,
-    /// Length of the delegation chain before this thread: 0 when a human
-    /// opened it.
+    /// Place of the thread in its delegation chain: 1 when a human opened
+    /// it, one more than `opener_thread_id` when its agent did. Servers
+    /// before #18 report 0 for a thread that a human opened.
     #[serde(default)]
     pub depth: u32,
     /// Where the thread runs.

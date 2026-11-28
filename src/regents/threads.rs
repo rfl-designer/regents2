@@ -67,6 +67,9 @@ const SCHEMA: store::Schema = store::Schema {
          );
          CREATE UNIQUE INDEX pending_mentions_one_open_per_thread
              ON pending_mentions(thread_id) WHERE phase IN ('waiting', 'delivered');",
+        // Version 5: delegation (#18). A thread that a human opened has
+        // depth 1, and before #18 a human opened every thread.
+        "UPDATE threads SET depth = 1 WHERE depth = 0;",
     ],
 };
 
@@ -155,8 +158,8 @@ pub(crate) struct NewThread {
     pub(crate) origin_message_id: Option<u64>,
     /// The thread whose agent mentioned this agent; `None` when a human did.
     pub(crate) opener_thread_id: Option<String>,
-    /// Length of the delegation chain before this thread: 0 when a human
-    /// opened it.
+    /// Place of the thread in its delegation chain: 1 when a human opened
+    /// it (`delegation_depth`).
     pub(crate) depth: u32,
     pub(crate) isolation: Isolation,
     /// Session of the agent CLI, to resume the thread.
@@ -192,6 +195,19 @@ pub(crate) struct ThreadRecord {
     pub(crate) queued_message_id: Option<u64>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
+}
+
+/// Depth of the thread that a mention opens: 1 for the mention of a human,
+/// one more than `opener_depth`, the thread whose agent posted the mention.
+/// `Err` with that depth when it is more than `max`, so that agents do not
+/// delegate in a loop.
+pub(crate) fn delegation_depth(opener_depth: Option<u32>, max: u32) -> Result<u32, u32> {
+    let depth = opener_depth.map_or(1, |depth| depth.saturating_add(1));
+    if depth > max {
+        Err(depth)
+    } else {
+        Ok(depth)
+    }
 }
 
 /// What a mention did to the queue.
@@ -645,6 +661,26 @@ impl ThreadRegistry {
         Ok(self.query(&format!("WHERE id = {row}"), 1)?.pop())
     }
 
+    /// The delegation chain of the thread `id`: the thread that a human
+    /// opened first, `id` last. Empty when there is no such thread.
+    pub(crate) fn chain(&self, id: &str) -> Result<Vec<ThreadRecord>, ThreadError> {
+        let mut chain: Vec<ThreadRecord> = Vec::new();
+        let mut next = Some(id.to_owned());
+        while let Some(id) = next {
+            // An opener is always older, but a hand-edited registry can loop.
+            if chain.iter().any(|record| record.id == id) {
+                break;
+            }
+            let Some(record) = self.get(&id)? else {
+                break;
+            };
+            next = record.opener_thread_id.clone();
+            chain.push(record);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
     /// Undoes the resume of `previous`, the thread as it was queued, whose
     /// CLI did not start: the thread is done again in its previous turn, so
     /// the next reply resumes it.
@@ -956,7 +992,7 @@ mod tests {
             channel: Some("geral".into()),
             origin_message_id: Some(message),
             opener_thread_id: None,
-            depth: 0,
+            depth: 1,
             isolation: Isolation::Shared,
             session_id: Some(format!("session-{message}")),
         }
@@ -964,6 +1000,46 @@ mod tests {
 
     fn at(seconds: i64) -> time::OffsetDateTime {
         time::OffsetDateTime::from_unix_timestamp(1_795_802_645 + seconds).unwrap()
+    }
+
+    // critério 18.3 (núcleo): past the maximum depth a mention opens no thread.
+    #[test]
+    fn the_delegation_depth_grows_by_one_up_to_the_maximum() {
+        assert_eq!(delegation_depth(None, 3), Ok(1));
+        assert_eq!(delegation_depth(Some(1), 3), Ok(2));
+        assert_eq!(delegation_depth(Some(2), 3), Ok(3));
+        assert_eq!(delegation_depth(Some(3), 3), Err(4));
+    }
+
+    // critério 18.2 (núcleo)
+    #[test]
+    fn the_chain_of_a_thread_starts_at_the_thread_of_the_human() {
+        let folder = TempFolder::new("threads-chain");
+        let registry = registry(&folder.0);
+        registry.create(mention("chief", 1), at(0)).unwrap();
+        let delegated = |agent: &str, opener: &str, depth| NewThread {
+            opener_thread_id: Some(opener.into()),
+            depth,
+            ..mention(agent, 2)
+        };
+        registry.create(delegated("b", "t1", 2), at(0)).unwrap();
+        registry.create(delegated("c", "t2", 3), at(0)).unwrap();
+
+        let ids = |id| -> Vec<(String, u32)> {
+            registry
+                .chain(id)
+                .unwrap()
+                .into_iter()
+                .map(|record| (record.id, record.depth))
+                .collect()
+        };
+
+        assert_eq!(
+            ids("t3"),
+            [("t1".into(), 1), ("t2".into(), 2), ("t3".into(), 3)]
+        );
+        assert_eq!(ids("t1"), [("t1".into(), 1)]);
+        assert_eq!(ids("t9"), []);
     }
 
     #[test]
@@ -983,7 +1059,7 @@ mod tests {
                 channel: Some("geral".into()),
                 origin_message_id: Some(3),
                 opener_thread_id: None,
-                depth: 0,
+                depth: 1,
                 isolation: Some(Isolation::Shared),
                 state: ThreadState::Active,
                 end_reason: None,
@@ -1372,6 +1448,7 @@ mod tests {
         let listed = registry(&folder.0).list().unwrap();
 
         assert_eq!((listed[0].turn, listed[0].turn_message_id), (0, Some(3)));
+        assert_eq!(listed[0].depth, 1, "a thread of a human has depth 1 (#18)");
         assert!(registry(&folder.0)
             .admit_resume("t1", 0, 5, at(0))
             .unwrap()
