@@ -1318,6 +1318,9 @@ impl App {
             Method::ChannelRename(params) => {
                 return self.handle_channel_rename(request.id, params);
             }
+            Method::ChannelSetDefault(params) => {
+                return self.handle_channel_set_default(request.id, params);
+            }
             _ => {
                 return responses::encode_error(
                     request.id,

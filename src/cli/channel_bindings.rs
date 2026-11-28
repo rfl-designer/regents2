@@ -7,7 +7,7 @@ use clap::Command;
 
 use crate::api::schema::channels::{
     ChannelCreateProjection, ChannelOpenProjection, ChannelPostProjection, ChannelReadProjection,
-    ChannelRenameProjection,
+    ChannelRenameProjection, ChannelSetDefaultProjection,
 };
 use crate::api::schema::{Method, Request};
 
@@ -27,6 +27,15 @@ pub(crate) fn new_channel_name() -> Input<String> {
         Ok(())
     })
     .value_name("NEW_NAME")
+}
+
+/// The default agent of `channel set-default`; an empty value removes it.
+pub(crate) fn default_agent() -> Input<Option<String>> {
+    Input::positional("agent", 1, |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .value_name("AGENT")
 }
 
 /// The message text: every word after the channel name, joined by spaces.
@@ -62,7 +71,7 @@ pub(crate) fn limit() -> Input<Option<u32>> {
     .help("Show at most N of the most recent messages")
 }
 
-const LEAVES: [Leaf; 5] = [
+const LEAVES: [Leaf; 6] = [
     Leaf {
         name: "create",
         about: "Create a channel",
@@ -76,6 +85,15 @@ const LEAVES: [Leaf; 5] = [
         id: "cli:channel:rename",
         arguments: ChannelRenameProjection::arguments,
         method: |matches| ChannelRenameProjection::from_matches(matches).map(Method::ChannelRename),
+    },
+    Leaf {
+        name: "set-default",
+        about: "Set the default agent of a channel; an empty agent (\"\") removes it",
+        id: "cli:channel:set-default",
+        arguments: ChannelSetDefaultProjection::arguments,
+        method: |matches| {
+            ChannelSetDefaultProjection::from_matches(matches).map(Method::ChannelSetDefault)
+        },
     },
     Leaf {
         name: "post",
@@ -187,6 +205,7 @@ fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
         Method::ChannelOpen(params) => &mut params.workspace_id,
         Method::ChannelCreate(params) => &mut params.workspace_id,
         Method::ChannelRename(params) => &mut params.workspace_id,
+        Method::ChannelSetDefault(params) => &mut params.workspace_id,
         _ => return Ok(request),
     };
     if workspace_id.is_none() {
@@ -313,6 +332,20 @@ mod tests {
                 "params": {"workspace_id": "w1", "channel": "deploy", "new_name": "release"}
             })
         );
+    }
+
+    #[test]
+    fn set_default_sends_the_channel_and_the_agent() {
+        assert_eq!(
+            parse(&["set-default", "--workspace", "w1", "geral", "chief"]),
+            serde_json::json!({
+                "id": "cli:channel:set-default", "method": "channel.set_default",
+                "params": {"workspace_id": "w1", "channel": "geral", "agent": "chief"}
+            })
+        );
+        assert_eq!(parse(&["set-default", "geral", ""])["params"]["agent"], "");
+        // No agent is a usage error, so a short command removes nothing.
+        assert!(fails(&["set-default", "geral"]));
     }
 
     #[test]

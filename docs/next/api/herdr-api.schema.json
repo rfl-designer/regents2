@@ -2103,6 +2103,32 @@
           ],
           "type": "object"
         },
+        "ChannelSetDefaultParams": {
+          "properties": {
+            "agent": {
+              "description": "Name of the agent that receives the human messages without a\nmention. Absent or empty removes the default agent of the channel.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channel": {
+              "description": "Channel name (slug), for example `geral`.",
+              "type": "string"
+            },
+            "workspace_id": {
+              "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "channel"
+          ],
+          "type": "object"
+        },
         "ClientShellSurfaceSetParams": {
           "description": "Updates whether the requesting client shell receives and controls pane presentation.",
           "properties": {
@@ -7116,6 +7142,22 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "channel.set_default",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChannelSetDefaultParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -11814,6 +11856,33 @@
                 "type",
                 "workspace_id",
                 "from",
+                "channel"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The default agent of a channel changed. `default_agent` is absent\nwhen the channel now has none.",
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "default_agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "channel_default_agent_set",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
                 "channel"
               ],
               "type": "object"

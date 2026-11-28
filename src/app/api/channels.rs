@@ -7,8 +7,8 @@
 
 use crate::api::schema::{
     ChannelAuthorInfo, ChannelAuthorKind, ChannelCreateParams, ChannelMessageInfo,
-    ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams, ErrorBody,
-    EventData, EventEnvelope, EventKind, ResponseResult,
+    ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams,
+    ChannelSetDefaultParams, ErrorBody, EventData, EventEnvelope, EventKind, ResponseResult,
 };
 use crate::app::App;
 use crate::layout::PaneId;
@@ -65,6 +65,45 @@ impl App {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }
+    }
+
+    pub(super) fn handle_channel_set_default(
+        &mut self,
+        id: String,
+        params: ChannelSetDefaultParams,
+    ) -> String {
+        match self.set_channel_default_agent(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// Sets or removes the default agent of a channel. Who may run it is #21.
+    fn set_channel_default_agent(
+        &mut self,
+        params: ChannelSetDefaultParams,
+    ) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        let channel = channel::open(&state_dir, &params.channel)?;
+        let agent = params
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = agent {
+            if !agents::list(&state_dir).iter().any(|a| a.name == name) {
+                return Err(error_body(
+                    "agent_not_found",
+                    format!("@{name} is not an agent of this workspace"),
+                ));
+            }
+        }
+        channel.set_default_agent(agent)?;
+        Ok(ResponseResult::ChannelDefaultAgentSet {
+            workspace_id: self.public_workspace_id(index),
+            channel: channel.name().to_owned(),
+            default_agent: agent.map(str::to_owned),
+        })
     }
 
     fn create_channel(&mut self, params: ChannelCreateParams) -> Result<ResponseResult, ErrorBody> {
@@ -363,6 +402,17 @@ impl App {
             &agents,
             replied_agent.as_deref(),
         );
+        // A human message with no mention, valid or not, and no reply goes
+        // to the default agent of the channel; without one it is a record.
+        if posted.author.kind == AuthorKind::Human
+            && posted.reply_to.is_none()
+            && posted.mentions.is_empty()
+            && unknown.is_empty()
+        {
+            if let Some(name) = channel.default_agent() {
+                self.open_default_agent_thread(index, &state_dir, &posted, &agents, &name);
+            }
+        }
         let channel_name = posted.channel.clone();
         if !unknown.is_empty() {
             let names: Vec<String> = unknown.iter().map(|name| format!("@{name}")).collect();
@@ -651,6 +701,10 @@ mod tests {
             let path = self.base.join(name);
             std::fs::create_dir_all(&path).unwrap();
             let path = crate::platform::canonical_path(&path).unwrap();
+            // No default agent: a post of these tests starts no agent CLI.
+            let geral = path.join(".regents/channels/geral");
+            std::fs::create_dir_all(&geral).unwrap();
+            std::fs::write(geral.join("channel.toml"), "").unwrap();
             let response = self.app.handle_workspace_add(
                 "add".into(),
                 WorkspaceAddParams {
