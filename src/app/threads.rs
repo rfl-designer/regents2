@@ -4,7 +4,9 @@
 //! presentation work. The thread registry in the workspace folder records
 //! it. When the agent finishes its turn, the CLI process ends and the thread
 //! keeps its CLI session. A threaded reply to a message of a done thread
-//! resumes that session in the next turn of the same thread (#14). A new
+//! resumes that session in the next turn of the same thread (#14). After a
+//! restart, an active thread is interrupted; only `thread resume` or a
+//! threaded reply resumes it (#19). A new
 //! mention of the agent of an active thread, in its channel, waits for the
 //! decision of that thread (#17, `pending`).
 
@@ -519,7 +521,7 @@ impl App {
     }
 
     /// A threaded reply: `reply`, a human post that answers a message of an
-    /// agent thread, resumes that thread when it is done. The result is the
+    /// agent thread, resumes that thread when it is done or interrupted. The result is the
     /// agent of the answered thread, which a mention in `reply` then does
     /// not open again; `None` means that `reply` is not a threaded reply and
     /// follows the normal routing. A thread that does not resume says why in
@@ -542,10 +544,11 @@ impl App {
             return None;
         }
         let thread_id = replied.origin_thread_id?;
-        let refusal = match self.resume_thread(state_dir, channel, reply, &thread_id, agents) {
-            Ok(_) => return Some(replied.author.id),
-            Err(refusal) => refusal,
-        };
+        let refusal =
+            match self.resume_thread(ws_idx, state_dir, channel, Some(reply), &thread_id, agents) {
+                Ok(_) => return Some(replied.author.id),
+                Err(refusal) => refusal,
+            };
         let (body, link) = match &refusal {
             Refusal::Running(body) | Refusal::Ended(body) => {
                 (body.clone(), Some(thread_id.as_str()))
@@ -558,14 +561,55 @@ impl App {
         matches!(refusal, Refusal::Running(_)).then_some(replied.author.id)
     }
 
-    /// The admission of the resume of the done thread `thread_id` by
-    /// `reply`: the thread enters the queue for its next turn, and the drain
+    /// `thread resume`: the explicit resume of the interrupted thread
+    /// `thread_id`. A system message in its channel says so and starts the
+    /// resumed turn. The error is `(code, message)`.
+    pub(crate) fn resume_interrupted_thread(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        thread_id: &str,
+    ) -> Result<(), (&'static str, String)> {
+        let record = threads::registry(state_dir)
+            .get(thread_id)
+            .map_err(|err| (err.code(), err.to_string()))?
+            .ok_or_else(|| {
+                (
+                    "thread_not_found",
+                    "the workspace has no such thread".to_owned(),
+                )
+            })?;
+        if record.state != ThreadState::Interrupted {
+            return Err((
+                "thread_not_interrupted",
+                format!("thread {thread_id} is not interrupted"),
+            ));
+        }
+        let channel = record
+            .channel
+            .as_deref()
+            .ok_or_else(|| "the thread has no channel".to_owned())
+            .and_then(|name| channel::open(state_dir, name).map_err(|err| err.to_string()))
+            .map_err(|err| ("thread_not_resumed", err))?;
+        let agents = agents::list(state_dir);
+        self.resume_thread(ws_idx, state_dir, &channel, None, thread_id, &agents)
+            .map_err(
+                |(Refusal::Running(body) | Refusal::Ended(body) | Refusal::NoThread(body))| {
+                    ("thread_not_resumed", body)
+                },
+            )
+    }
+
+    /// The admission of the resume of the done or interrupted thread
+    /// `thread_id` by `reply`, or by a system message that says so without
+    /// one: the thread enters the queue for its next turn, and the drain
     /// starts it. The error says why it did not resume.
     fn resume_thread(
         &mut self,
+        ws_idx: usize,
         state_dir: &Path,
         channel: &Channel,
-        reply: &Message,
+        reply: Option<&Message>,
         thread_id: &str,
         agents: &[AgentDefinition],
     ) -> Result<(), Refusal> {
@@ -580,16 +624,9 @@ impl App {
         let new_thread = format!("mencione @{agent} para abrir uma thread nova");
         let ended = |body: String| Err(Refusal::Ended(body));
         match record.state {
-            ThreadState::Done => {}
+            ThreadState::Done | ThreadState::Interrupted => {}
             ThreadState::Active | ThreadState::Queued => {
                 return Err(Refusal::Running(still_running(&agent, thread_id)));
-            }
-            // shortcut: an interrupted thread resumes only by `thread resume`
-            // (#19), which adds it to the compare-and-set of `resume`.
-            ThreadState::Interrupted => {
-                return ended(format!(
-                    "a thread {thread_id} de @{agent} foi interrompida; {new_thread}"
-                ));
             }
             ThreadState::Failed => {
                 return ended(format!(
@@ -658,11 +695,26 @@ impl App {
             Ok(None) => {}
             Err(err) => return Err(not_resumed(&err.to_string())),
         }
+        let anchor = match reply {
+            Some(reply) => reply.id,
+            None => {
+                let message = channel
+                    .post_system(
+                        format!("a thread {thread_id} de @{agent} foi retomada"),
+                        Some(thread_id.to_owned()),
+                        time::OffsetDateTime::now_utc(),
+                    )
+                    .map_err(|err| not_resumed(&err.to_string()))?;
+                let id = message.id;
+                self.announce_channel_message(ws_idx, message);
+                id
+            }
+        };
         registry
             .admit_resume(
                 thread_id,
                 record.turn,
-                reply.id,
+                anchor,
                 time::OffsetDateTime::now_utc(),
             )
             .map_err(|err| not_resumed(&err.to_string()))?
@@ -2750,7 +2802,8 @@ contains = ["FAKE-WORKING"]
         );
     }
 
-    // Table: Queued, Interrupted, Failed and Unknown.
+    // Table: Queued, Failed and Unknown. Since #19 a reply resumes an
+    // interrupted thread (critério 19.5).
     #[tokio::test]
     async fn a_reply_to_a_thread_that_is_not_done_does_not_resume_it() {
         let new_thread = "mencione @chief para abrir uma thread nova";
@@ -2758,10 +2811,6 @@ contains = ["FAKE-WORKING"]
             (
                 "queued",
                 "@chief ainda está na thread t1; a resposta fica no canal".to_owned(),
-            ),
-            (
-                "interrupted",
-                format!("a thread t1 de @chief foi interrompida; {new_thread}"),
             ),
             (
                 "failed",

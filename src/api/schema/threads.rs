@@ -1,4 +1,5 @@
 //! Regents threads and agent definitions: `thread.list`, `thread.get`, `thread.open`,
+//! `thread.resume`,
 //! `thread.accept`, `thread.fork` and
 //! `agent.definition.list` (ADR-0004). `agent.*` without `definition` is
 //! herdr's family for agent processes in panes.

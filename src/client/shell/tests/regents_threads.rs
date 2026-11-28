@@ -263,3 +263,43 @@ fn a_queued_thread_shows_its_place_and_that_the_queue_waits_for_an_approval() {
         "{lines:#?}"
     );
 }
+
+// critério 19.2 (ação no índice) e 19.3: only the resume action of an
+// interrupted row asks for a resume; a click on the row only opens it.
+#[test]
+fn the_resume_action_of_an_interrupted_thread_asks_the_server_to_resume_it() {
+    let mut state = state_with_threads(
+        vec![
+            thread("t2", "chief", "geral", ThreadState::Interrupted),
+            thread("t1", "chief", "geral", ThreadState::Done),
+        ],
+        surface(),
+    );
+    let lines = sidebar_lines(&mut state);
+    assert_eq!(state.hits.thread_resumes.len(), 1, "{lines:#?}");
+    let (action, _, thread_id) = state.hits.thread_resumes[0].clone();
+    assert_eq!(thread_id, "t2");
+    // The whole row: the action must not cover the agent or the thread ID.
+    assert_eq!(lines[action.y as usize].trim_end(), "   · @chief t2 resume");
+    let row_text = &lines[action.y as usize];
+    let start = row_text[..row_text.find("resume").unwrap()].chars().count();
+    assert_eq!(
+        (action.x as usize, action.width),
+        (start, 6),
+        "the action covers the word resume"
+    );
+
+    let resumed = click(&mut state, action.x, action.y);
+    let (row, _, _) = state.hits.threads[0].clone();
+    let opened = click(&mut state, row.x, row.y);
+
+    let params = crate::api::schema::ThreadOpenParams {
+        workspace_id: Some("ws_1".into()),
+        thread_id: "t2".into(),
+    };
+    assert_eq!(
+        endpoint_methods(&resumed),
+        [&Method::ThreadResume(params.clone())]
+    );
+    assert_eq!(endpoint_methods(&opened), [&Method::ThreadOpen(params)]);
+}

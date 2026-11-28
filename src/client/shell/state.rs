@@ -102,6 +102,8 @@ pub(super) struct ShellHitMap {
     /// Regents: the thread rows of the agents section, with the workspace and
     /// thread IDs.
     pub(super) threads: Vec<(Rect, String, String)>,
+    /// Regents: the resume actions of the interrupted thread rows (#19).
+    pub(super) thread_resumes: Vec<(Rect, String, String)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,

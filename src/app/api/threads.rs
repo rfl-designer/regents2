@@ -1,5 +1,6 @@
 //! Thread and agent definition commands (Regents): `thread.list`,
-//! `thread.get`, `thread.open`, `thread.accept`, `thread.fork` and `agent.definition.list`.
+//! `thread.get`, `thread.open`, `thread.resume`, `thread.accept`, `thread.fork` and
+//! `agent.definition.list`.
 
 use crate::api::schema::{
     AgentApproval, AgentCliKind, AgentDefinitionInfo, AgentDefinitionListParams, AgentIsolation,
@@ -175,6 +176,22 @@ impl App {
 
     pub(super) fn handle_thread_get(&mut self, id: String, params: ThreadOpenParams) -> String {
         match self.get_thread(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// `thread.resume`: an explicit resume of an interrupted thread (#19).
+    /// The result is the thread as `thread.get` shows it, queued or active.
+    pub(super) fn handle_thread_resume(&mut self, id: String, params: ThreadOpenParams) -> String {
+        let resumed = self
+            .folder_state_dir(params.workspace_id.clone())
+            .and_then(|(index, state_dir)| {
+                self.resume_interrupted_thread(index, &state_dir, params.thread_id.trim())
+                    .map_err(|(code, message)| error_body(code, message))
+            })
+            .and_then(|()| self.get_thread(params));
+        match resumed {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }

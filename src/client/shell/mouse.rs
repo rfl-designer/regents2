@@ -2180,6 +2180,24 @@ impl ClientShellState {
                     );
                     return;
                 }
+                let resume = self
+                    .hits
+                    .thread_resumes
+                    .iter()
+                    .find(|(rect, _, _)| super::contains(*rect, point))
+                    .map(|(_, workspace_id, thread_id)| (workspace_id.clone(), thread_id.clone()));
+                if let Some((workspace_id, thread_id)) = resume {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::ThreadResume(
+                            crate::api::schema::ThreadOpenParams {
+                                workspace_id: Some(workspace_id),
+                                thread_id,
+                            },
+                        ),
+                        outcome,
+                    );
+                    return;
+                }
                 let thread = self
                     .hits
                     .threads

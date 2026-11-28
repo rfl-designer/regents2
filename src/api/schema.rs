@@ -159,6 +159,7 @@ operations::define_operations! {
     ThreadList(ThreadListParams) => "thread.list", false, false;
     ThreadOpen(ThreadOpenParams) => "thread.open", true, true;
     ThreadGet(ThreadOpenParams) => "thread.get", false, false;
+    ThreadResume(ThreadOpenParams) => "thread.resume", false, true;
     ThreadAccept(ThreadDecisionParams) => "thread.accept", false, false;
     ThreadFork(ThreadDecisionParams) => "thread.fork", false, false;
     AgentDefinitionList(AgentDefinitionListParams) => "agent.definition.list", false, false;
