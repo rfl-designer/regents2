@@ -64,6 +64,10 @@ The agent library is a global collection of agents in the Regents configuration 
 
 `regents agent open <name>` opens a direct conversation with an agent: its CLI runs with the whole agent definition (role, model, approval and isolation) in a new pane of the layout, and you talk to the CLI directly. The conversation is a thread in the `direct` group of the thread index. It takes no slot of `max_active_threads`, never waits in the thread queue, and writes nothing to a channel. When you close its pane or quit the CLI, the thread ends `done` and keeps its CLI session. A server restart or a live handoff stops the CLI: the thread becomes `interrupted`, its pane does not come back with the CLI, and `regents thread resume <id>` resumes the CLI session with the whole agent definition in a new pane of the layout.
 
+## Pinned thread
+
+A thread opens as a popup over the layout. The `pin` action on the border of the popup of a running thread, or `regents thread pin <id>`, moves the thread into the layout as a normal pane, to the right of the focused pane, and closes the popup. The CLI process does not restart, and the thread stays the same: the thread index shows the same ID and the same state, it keeps its slot of `max_active_threads`, and when its turn ends, the thread ends as before and its pane closes. A server restart or a live handoff stops the CLI: the thread becomes `interrupted`, and its pane comes back in the layout as a shell with the label of the thread. This shell only marks the place of the thread: it does not run the thread. `regents thread resume <id>` resumes the thread in the background, in a popup, and not in this pane. To see the thread in the layout again, pin it again.
+
 ## Session
 
 A session is a persistent Herdr server namespace. The default `herdr` command attaches to the default session.

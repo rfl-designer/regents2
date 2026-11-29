@@ -588,6 +588,7 @@ impl ClientShellState {
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
         }
         self.hits.popup = None;
+        self.hits.popup_pin = Rect::default();
         if let Some(popup) = surface.popup.as_deref() {
             let width = popup.width.map(client_popup_size);
             let height = popup.height.map(client_popup_size);
@@ -607,6 +608,25 @@ impl ClientShellState {
                     &mut composed,
                 );
                 ratatui::widgets::Widget::render(block, geometry.outer, &mut composed);
+                // Regents (#27): a running thread popup has a pin action on
+                // the right of its top border.
+                const PIN: &str = " pin ";
+                let pin_width = PIN.len() as u16;
+                if snapshot.popup_thread.is_some() && geometry.outer.width > pin_width + 2 {
+                    let pin = Rect::new(
+                        geometry.outer.right() - 1 - pin_width,
+                        geometry.outer.y,
+                        pin_width,
+                        1,
+                    );
+                    composed.set_string(
+                        pin.x,
+                        pin.y,
+                        PIN,
+                        ratatui::style::Style::default().fg(self.config.palette.accent),
+                    );
+                    self.hits.popup_pin = pin;
+                }
                 frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
                 blit_pane_surface(&mut frame, &popup.frame, geometry.inner);
                 self.hits.popup = Some(PaneHit {

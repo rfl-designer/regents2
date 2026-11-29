@@ -13,7 +13,10 @@
 //! the layout and you talk to it directly. It takes no slot, posts nothing to
 //! a channel, and ends done, with its session, when its pane closes. A
 //! restart or a handoff interrupts it, and `thread resume` opens it again in a
-//! new pane of the layout.
+//! new pane of the layout. A pinned thread (#27) is a thread whose background
+//! pane moved, with its process, into the layout; it stays the same thread.
+//! A restart or a handoff interrupts it too, and its pane stays in the layout
+//! as a shell.
 
 mod pending;
 
@@ -75,6 +78,16 @@ pub(crate) struct RunningThread {
     /// A direct conversation: its pane is a pane of the layout, which herdr
     /// closes, and an idle does not end it.
     direct: bool,
+    /// Pinned (#27): its pane moved from the background into the layout.
+    /// The thread ends as before, and its pane then closes.
+    pinned: bool,
+}
+
+impl RunningThread {
+    /// Its CLI runs in a pane of the layout, not in a background pane.
+    fn in_layout(&self) -> bool {
+        self.direct || self.pinned
+    }
 }
 
 /// The first prompt of a thread opened by `message`: the mention and the
@@ -513,6 +526,7 @@ impl App {
                         turn_message_id: thread.turn_message_id,
                         decision_turn: false,
                         direct,
+                        pinned: false,
                     },
                 );
                 Ok(pane_id)
@@ -1088,13 +1102,13 @@ impl App {
     }
 
     /// `pane.close` on a background thread pane: the thread ends as failed.
-    /// False when the pane is not one; the pane of a direct conversation
-    /// closes as a pane of the layout.
+    /// False when the pane is not one; the pane of a direct conversation or
+    /// of a pinned thread closes as a pane of the layout.
     pub(crate) fn close_thread_pane(&mut self, pane_id: PaneId) -> bool {
         if self
             .running_threads
             .get(&pane_id)
-            .is_none_or(|thread| thread.direct)
+            .is_none_or(RunningThread::in_layout)
         {
             return false;
         }
@@ -1139,23 +1153,25 @@ impl App {
         self.refresh_folder_threads();
     }
 
-    /// Marks the direct conversations interrupted before a live handoff,
-    /// which does not carry them (#26). The result is their panes, which the
-    /// caller closes so the new server shows no CLI of an interrupted thread.
-    pub(crate) fn interrupt_direct_conversations(&mut self) -> Vec<PaneId> {
-        let panes: Vec<PaneId> = self
+    /// Marks the threads that run in a pane of the layout interrupted before
+    /// a live handoff, which does not carry them: direct conversations (#26)
+    /// and pinned threads (#27). The result is their panes, each with true for
+    /// a pinned thread, where the caller stops the CLI so the new server shows
+    /// no CLI of an interrupted thread.
+    pub(crate) fn interrupt_layout_threads(&mut self) -> Vec<(PaneId, bool)> {
+        let panes: Vec<(PaneId, bool)> = self
             .running_threads
             .iter()
-            .filter(|(_, thread)| thread.direct)
-            .map(|(&pane_id, _)| pane_id)
+            .filter(|(_, thread)| thread.in_layout())
+            .map(|(&pane_id, thread)| (pane_id, thread.pinned))
             .collect();
-        for pane_id in &panes {
+        for (pane_id, _) in &panes {
             if let Some(thread) = self.running_threads.remove(pane_id) {
                 self.interrupt_thread(
                     &thread.state_dir,
                     &thread.thread_id,
                     &thread.agent,
-                    None,
+                    thread.channel.as_deref(),
                     SERVER_HANDOFF,
                 );
             }
@@ -1164,11 +1180,13 @@ impl App {
         panes
     }
 
-    /// Keeps the panes of direct conversations out of the agent restore of
-    /// herdr: without the role and the credential of the thread, a restart
-    /// brings such a pane back as a shell, and `thread resume` is the way
-    /// back to the conversation (#26).
-    pub(crate) fn forget_direct_conversations_in_snapshot(
+    /// Keeps the panes of the threads that run in the layout out of the
+    /// agent restore of herdr: without the role and the credential of the
+    /// thread, a restart brings such a pane back as a shell, and `thread
+    /// resume` is the way back to the thread (#19, #26). The pane of a pinned
+    /// thread keeps its label, so the restored pane shows which thread was
+    /// pinned there (#27).
+    pub(crate) fn forget_layout_thread_clis_in_snapshot(
         &self,
         snapshot: &mut crate::persist::SessionSnapshot,
     ) {
@@ -1178,22 +1196,25 @@ impl App {
             .flat_map(|workspace| &mut workspace.tabs)
             .flat_map(|tab| &mut tab.panes);
         for (raw, pane) in panes {
-            let pane_id = PaneId::from_raw(*raw);
-            if self
+            let Some(thread) = self
                 .running_threads
-                .get(&pane_id)
-                .is_some_and(|thread| thread.direct)
-            {
+                .get(&PaneId::from_raw(*raw))
+                .filter(|thread| thread.in_layout())
+            else {
+                continue;
+            };
+            if thread.direct {
                 pane.label = None;
-                pane.agent_session = None;
-                pane.agent_resume = None;
-                pane.launch_argv = None;
             }
+            pane.agent_session = None;
+            pane.agent_resume = None;
+            pane.launch_argv = None;
         }
     }
 
-    /// Records the final state, removes the background pane and stops its
-    /// CLI process. The CLI session stays in the registry.
+    /// Records the final state, removes the background pane or the pane of
+    /// a pinned thread and stops its CLI process. The CLI session stays in
+    /// the registry.
     fn end_thread(&mut self, pane_id: PaneId, state: ThreadState, reason: Option<&str>) {
         let Some(thread) = self.running_threads.remove(&pane_id) else {
             return;
@@ -1235,7 +1256,11 @@ impl App {
         }
         self.refresh_folder_threads();
         // herdr closes the pane of a direct conversation, a pane of the layout.
-        if !thread.direct {
+        // The pane of a pinned thread closes with the thread, as a background
+        // pane does; when herdr already closed it, nothing is left to do.
+        if thread.pinned {
+            self.release_thread_layout_pane(pane_id, false);
+        } else if !thread.direct {
             for workspace in &mut self.state.workspaces {
                 workspace.remove_background_pane(pane_id);
             }
@@ -1440,6 +1465,22 @@ impl App {
         })
     }
 
+    /// The running thread that the open popup shows, for the pin action of
+    /// the popup.
+    pub(crate) fn popup_thread(&self) -> Option<crate::api::schema::ThreadOpenParams> {
+        let popup = self
+            .state
+            .popup_pane
+            .as_ref()
+            .filter(|popup| popup.thread)?;
+        let thread = self.running_threads.get(&popup.pane_id)?;
+        let (ws_idx, _) = self.find_pane(popup.pane_id)?;
+        Some(crate::api::schema::ThreadOpenParams {
+            workspace_id: Some(self.public_workspace_id(ws_idx)),
+            thread_id: thread.thread_id.clone(),
+        })
+    }
+
     /// Shows the thread `thread_id` as a popup over the layout: the pane of a
     /// running thread, or the recorded output of an ended one, read only.
     /// Closing the popup of a running thread keeps the thread.
@@ -1458,15 +1499,11 @@ impl App {
             .running_threads
             .iter()
             .find(|(_, thread)| thread.thread_id == thread_id && thread.state_dir == state_dir)
-            .map(|(&pane_id, thread)| (pane_id, thread.terminal_id.clone(), thread.direct));
+            .map(|(&pane_id, thread)| (pane_id, thread.terminal_id.clone(), thread.in_layout()));
         if let Some((pane_id, _, true)) = running {
-            // A direct conversation is already a pane of the layout.
-            if let Some((ws_idx, _)) = self.find_pane(pane_id) {
-                self.state.focus_pane_in_workspace(ws_idx, pane_id);
-                self.state.mode = crate::app::Mode::Terminal;
-                self.render_dirty.request_generic();
-                self.render_notify.notify_one();
-            }
+            // A direct conversation or a pinned thread is already a pane of
+            // the layout.
+            self.focus_layout_pane(pane_id);
             return Ok(());
         }
         if let Some((pane_id, terminal_id, _)) = running {
@@ -1504,6 +1541,90 @@ impl App {
             tracing::warn!(thread = %thread_id, %err, "cannot open the thread output popup");
             ThreadPopupError::CannotStart
         })
+    }
+}
+
+impl App {
+    /// Pins the running thread `thread_id` (#27): its background pane moves,
+    /// with its process, into the layout of its workspace, to the right of
+    /// the focused pane, and takes the focus. The popup of the thread
+    /// closes. The thread stays the same: it keeps its slot and its state,
+    /// and when it ends, its pane closes. A thread that already runs in the
+    /// layout only takes the focus. The error is `(code, message)`.
+    pub(crate) fn pin_thread(
+        &mut self,
+        state_dir: &Path,
+        thread_id: &str,
+    ) -> Result<(), (&'static str, String)> {
+        let Some((&pane_id, thread)) = self
+            .running_threads
+            .iter()
+            .find(|(_, thread)| thread.thread_id == thread_id && thread.state_dir == state_dir)
+        else {
+            return Err((
+                "thread_not_running",
+                format!("thread {thread_id} does not run; only a running thread can be pinned"),
+            ));
+        };
+        if !thread.in_layout() {
+            let (ws_idx, tab_idx) =
+                self.move_background_pane_into_layout(pane_id)
+                    .ok_or_else(|| {
+                        (
+                            "thread_not_pinned",
+                            format!("the pane of thread {thread_id} cannot move into the layout"),
+                        )
+                    })?;
+            if let Some(thread) = self.running_threads.get_mut(&pane_id) {
+                thread.pinned = true;
+            }
+            if self
+                .state
+                .popup_pane
+                .as_ref()
+                .is_some_and(|popup| popup.thread && popup.pane_id == pane_id)
+            {
+                self.close_popup_pane();
+            }
+            self.schedule_session_save();
+            self.emit_layout_updated_event(ws_idx, tab_idx);
+        }
+        self.focus_layout_pane(pane_id);
+        Ok(())
+    }
+
+    /// Moves the background pane `pane_id` into the active tab of its
+    /// workspace, to the right of the focused pane. Its terminal and its
+    /// process do not change. The result is its workspace and tab.
+    fn move_background_pane_into_layout(&mut self, pane_id: PaneId) -> Option<(usize, usize)> {
+        let (ws_idx, _) = self.find_pane(pane_id)?;
+        let workspace = &mut self.state.workspaces[ws_idx];
+        let target = workspace.focused_pane_id()?;
+        let tab_idx = workspace.find_tab_index_for_pane(target)?;
+        // Not `remove_background_pane`: the pane keeps its public ID.
+        let pane_state = workspace.background_panes.remove(&pane_id)?;
+        let moved = crate::workspace::MovedPane {
+            pane_id,
+            pane_state,
+        };
+        let direction = ratatui::layout::Direction::Horizontal;
+        match workspace.insert_moved_pane_into_tab(tab_idx, target, moved, direction, 0.5, true) {
+            Ok(_) => Some((ws_idx, tab_idx)),
+            Err(moved) => {
+                workspace.background_panes.insert(pane_id, moved.pane_state);
+                None
+            }
+        }
+    }
+
+    /// Gives the focus to the pane of the layout `pane_id`.
+    fn focus_layout_pane(&mut self, pane_id: PaneId) {
+        if let Some((ws_idx, _)) = self.find_pane(pane_id) {
+            self.state.focus_pane_in_workspace(ws_idx, pane_id);
+            self.state.mode = crate::app::Mode::Terminal;
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
     }
 }
 
@@ -1778,6 +1899,7 @@ impl App {
                     turn_message_id: Some(1),
                     decision_turn: false,
                     direct: false,
+                    pinned: false,
                 },
             );
         }
@@ -2398,7 +2520,7 @@ contains = ["FAKE-WORKING"]
         assert!(opened.get("error").is_none(), "{opened}");
         let pane_id = fixture.running_pane("t1");
 
-        fixture.app.close_direct_conversations_for_handoff();
+        fixture.app.release_layout_threads_for_handoff();
 
         let record = &Fixture::records(&state_dir)[0];
         assert_eq!(record.state, ThreadState::Interrupted);
@@ -2467,7 +2589,7 @@ contains = ["FAKE-WORKING"]
                 .unwrap()
                 .child_pid();
 
-            fixture.app.close_direct_conversations_for_handoff();
+            fixture.app.release_layout_threads_for_handoff();
 
             let record = &Fixture::records(&state_dir)[0];
             assert_eq!(record.state, ThreadState::Interrupted);
@@ -2488,6 +2610,246 @@ contains = ["FAKE-WORKING"]
             assert!(fixture.app.running_threads.is_empty());
             fixture.app.state.assert_invariants_for_test();
         }
+    }
+
+    impl Fixture {
+        /// `thread.pin` of `t1`.
+        fn pin(&mut self, workspace_id: &str) -> Value {
+            self.request(
+                "thread.pin",
+                json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+            )
+        }
+
+        /// The pane of the layout of the workspace at `ws_idx` other than
+        /// `pane_id` closes, so `pane_id` is its last pane.
+        fn close_other_panes(&mut self, ws_idx: usize, pane_id: PaneId) {
+            let others: Vec<PaneId> = self.app.state.workspaces[ws_idx].tabs[0]
+                .layout
+                .pane_ids()
+                .into_iter()
+                .filter(|id| *id != pane_id)
+                .collect();
+            for other in others {
+                let other = self.public_pane_id(other);
+                let closed = self.request("pane.close", json!({"pane_id": other}));
+                assert!(closed.get("error").is_none(), "{closed}");
+            }
+        }
+
+        fn child_pid(&self, pane_id: PaneId) -> Option<u32> {
+            let (_, pane) = self.app.find_pane(pane_id)?;
+            self.app
+                .terminal_runtimes
+                .get(&pane.attached_terminal_id)?
+                .child_pid()
+        }
+    }
+
+    // critério 27.1: the pin moves the background pane, with its terminal,
+    // its public ID and its process, into the layout, focuses it and closes
+    // the popup of the thread.
+    #[tokio::test]
+    async fn the_pin_moves_the_thread_pane_into_the_layout_and_closes_its_popup() {
+        let mut fixture = Fixture::new("pin");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let terminal_id = fixture.app.running_threads[&pane_id].terminal_id.clone();
+        let public_pane_id = fixture.public_pane_id(pane_id);
+        let pid = fixture.child_pid(pane_id);
+        let opened = fixture.request(
+            "thread.open",
+            json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        let popup_thread = fixture.app.popup_thread().map(|thread| thread.thread_id);
+        assert_eq!(popup_thread.as_deref(), Some("t1"));
+
+        let pinned = fixture.pin(&workspace_id);
+
+        assert_eq!(pinned["result"]["thread"]["state"], "active", "{pinned}");
+        assert_eq!(
+            pinned["result"]["thread"]["pane_id"],
+            public_pane_id.as_str()
+        );
+        let workspace = &fixture.app.state.workspaces[ws_idx];
+        assert!(workspace.find_tab_index_for_pane(pane_id).is_some());
+        assert!(!workspace.is_background_pane(pane_id));
+        assert_eq!(workspace.focused_pane_id(), Some(pane_id));
+        assert_eq!(workspace.terminal_id(pane_id), Some(&terminal_id));
+        assert_eq!(fixture.public_pane_id(pane_id), public_pane_id);
+        assert!(pid.is_some());
+        assert_eq!(fixture.child_pid(pane_id), pid, "the CLI started again");
+        assert!(fixture.app.state.popup_pane.is_none(), "the popup is open");
+        assert!(fixture.app.popup_thread().is_none());
+        fixture.app.state.assert_invariants_for_test();
+
+        // A pinned thread opens as its pane of the layout, and a second pin
+        // changes nothing.
+        let again = fixture.pin(&workspace_id);
+        assert!(again.get("error").is_none(), "{again}");
+        let opened = fixture.request(
+            "thread.open",
+            json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        assert!(fixture.app.state.popup_pane.is_none());
+        assert_eq!(fixture.child_pid(pane_id), pid);
+        fixture.app.state.assert_invariants_for_test();
+    }
+
+    // critério 27.2: a pinned thread is the same thread: an idle still ends
+    // it done, and then its pane leaves the layout. When that pane is the
+    // last one of its workspace, it stays as a shell and the workspace stays.
+    #[tokio::test]
+    async fn a_pinned_thread_ends_as_before_and_its_pane_closes() {
+        for last_pane in [false, true] {
+            let mut fixture = Fixture::new("pin-end");
+            let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+            let pane_id = fixture.thread(ws_idx, &state_dir);
+            let pinned = fixture.pin(&workspace_id);
+            assert!(pinned.get("error").is_none(), "{pinned}");
+            if last_pane {
+                fixture.close_other_panes(ws_idx, pane_id);
+            }
+            let cli_pid = fixture.child_pid(pane_id);
+            let workspaces = fixture.app.state.workspaces.len();
+
+            fixture.finish_turn(pane_id);
+
+            assert_eq!(Fixture::records(&state_dir)[0].state, ThreadState::Done);
+            assert_eq!(fixture.app.state.workspaces.len(), workspaces);
+            assert_eq!(fixture.app.find_pane(pane_id).is_some(), last_pane);
+            if last_pane {
+                assert_ne!(fixture.child_pid(pane_id), cli_pid, "the CLI still runs");
+            }
+            fixture.app.state.assert_invariants_for_test();
+        }
+    }
+
+    // review 27 (fechar e sair): closing the pane of a pinned thread ends it
+    // failed, as for a background pane, and the exit of its CLI ends it with
+    // the state of the exit. Each time, its pane leaves the layout once.
+    #[tokio::test]
+    async fn closing_or_exiting_a_pinned_thread_ends_it_and_removes_its_pane() {
+        for exit in [false, true] {
+            let mut fixture = Fixture::new("pin-close");
+            let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+            let pane_id = fixture.thread(ws_idx, &state_dir);
+            let pinned = fixture.pin(&workspace_id);
+            assert!(pinned.get("error").is_none(), "{pinned}");
+            let panes = fixture.app.state.workspaces[ws_idx].tabs[0]
+                .layout
+                .pane_count();
+
+            if exit {
+                fixture.exit(pane_id);
+            } else {
+                let public_pane_id = fixture.public_pane_id(pane_id);
+                let closed = fixture.request("pane.close", json!({"pane_id": public_pane_id}));
+                assert!(closed.get("error").is_none(), "{closed}");
+            }
+
+            let record = &Fixture::records(&state_dir)[0];
+            assert_eq!(record.state, ThreadState::Failed, "{exit}");
+            let reason = if exit {
+                "the agent CLI exited before it did any work"
+            } else {
+                PANE_CLOSED
+            };
+            assert_eq!(record.end_reason.as_deref(), Some(reason));
+            assert!(fixture.app.find_pane(pane_id).is_none(), "{exit}");
+            let layout = &fixture.app.state.workspaces[ws_idx].tabs[0].layout;
+            assert_eq!(layout.pane_count(), panes - 1, "{exit}");
+            assert!(fixture.app.running_threads.is_empty());
+            fixture.app.state.assert_invariants_for_test();
+        }
+    }
+
+    // critério 27.3: the session file keeps the pane of a pinned thread in
+    // the layout with its label, without the CLI: a restart brings it back
+    // as a shell, and the thread is interrupted (#19).
+    #[tokio::test]
+    async fn the_session_file_keeps_a_pinned_thread_pane_without_its_cli() {
+        let mut fixture = Fixture::new("pin-session-file");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let pinned = fixture.pin(&workspace_id);
+        assert!(pinned.get("error").is_none(), "{pinned}");
+        let terminal_id = fixture.app.running_threads[&pane_id].terminal_id.clone();
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sid").unwrap(),
+        };
+        let terminals = &mut fixture.app.state.terminals;
+        terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(session);
+
+        let super::super::session::SessionSaveJob::Save { snapshot, .. } =
+            fixture.app.capture_session_save_job()
+        else {
+            panic!("the session has workspaces");
+        };
+
+        let saved = snapshot
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .find_map(|tab| tab.panes.get(&pane_id.raw()))
+            .expect("the pane is in the layout");
+        assert_eq!(saved.label.as_deref(), Some("@chief · t1"));
+        assert!(saved.agent_session.is_none(), "{:?}", saved.agent_session);
+        assert!(saved.agent_resume.is_none());
+        assert!(saved.launch_argv.is_none());
+    }
+
+    // critério 27.3 (handoff): before a live handoff, a pinned thread becomes
+    // interrupted, says so in its channel, and its pane stays in the layout as
+    // a shell with its label, so the new server shows no CLI of an
+    // interrupted thread.
+    #[tokio::test]
+    async fn a_handoff_keeps_the_pane_of_an_interrupted_pinned_thread_as_a_shell() {
+        let mut fixture = Fixture::new("pin-handoff");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let pinned = fixture.pin(&workspace_id);
+        assert!(pinned.get("error").is_none(), "{pinned}");
+        let cli_pid = fixture.child_pid(pane_id);
+
+        fixture.app.release_layout_threads_for_handoff();
+
+        let record = &Fixture::records(&state_dir)[0];
+        assert_eq!(record.state, ThreadState::Interrupted);
+        assert_eq!(record.end_reason.as_deref(), Some(SERVER_HANDOFF));
+        assert_eq!(
+            Fixture::system_bodies(&state_dir),
+            [format!(
+                "a thread de @chief foi interrompida: {SERVER_HANDOFF}"
+            )]
+        );
+        let (_, pane) = fixture.app.find_pane(pane_id).expect("the pane closed");
+        let terminal = &fixture.app.state.terminals[&pane.attached_terminal_id];
+        assert_eq!(terminal.manual_label.as_deref(), Some("@chief · t1"));
+        assert!(fixture.child_pid(pane_id).is_some());
+        assert_ne!(fixture.child_pid(pane_id), cli_pid, "the CLI still runs");
+        assert!(fixture.app.running_threads.is_empty());
+        fixture.app.state.assert_invariants_for_test();
+    }
+
+    #[tokio::test]
+    async fn only_a_running_thread_can_be_pinned() {
+        let mut fixture = Fixture::new("pin-not-running");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        fixture.finish_turn(pane_id);
+
+        let refused = fixture.pin(&workspace_id);
+
+        assert_eq!(refused["error"]["code"], "thread_not_running", "{refused}");
+        fixture.app.state.assert_invariants_for_test();
     }
 
     #[tokio::test]

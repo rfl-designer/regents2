@@ -1189,3 +1189,116 @@ fn add_from_library_with_an_invalid_thread_credential_copies_nothing() {
     );
     assert!(!folder.join(".regents/agents/reviewer.md").exists());
 }
+
+/// The pane `pane_id` when it is in the layout of a tab.
+fn layout_pane(sandbox: &Sandbox, pane_id: &str) -> Option<Value> {
+    sandbox.api("pane.list", serde_json::json!({}))["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["pane_id"] == pane_id && pane["tab_id"] != "")
+        .cloned()
+}
+
+/// Pin (#27): an `@chief` mention of `#geral` whose CLI runs. The result is
+/// the public pane ID of the thread.
+fn running_thread(sandbox: &Sandbox, fake: &FakeClaude) -> String {
+    add_workspace(sandbox, "projeto");
+    sandbox.cli(&["channel", "post", "geral", "@chief", "olá"]);
+    fake.wait_for_args();
+    let pane_id = threads(sandbox)[0]["pane_id"].as_str().unwrap().to_owned();
+    assert!(
+        layout_pane(sandbox, &pane_id).is_none(),
+        "a thread starts in the background"
+    );
+    pane_id
+}
+
+// critério 27.1
+#[test]
+fn thread_pin_moves_the_terminal_of_the_thread_into_the_layout_without_a_restart() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let pane_id = running_thread(&sandbox, &fake);
+    let pid = fake.pid();
+    sandbox.cli(&["thread", "open", "t1"]);
+
+    let pinned = sandbox.cli(&["thread", "pin", "t1"]);
+
+    assert_eq!(pinned["thread"]["pane_id"], pane_id.as_str(), "{pinned}");
+    let pane = layout_pane(&sandbox, &pane_id)
+        .unwrap_or_else(|| panic!("pane {pane_id} is not in the layout"));
+    assert_eq!(pane["focused"], true, "{pane}");
+    assert_eq!(pane["label"], "@chief · t1", "{pane}");
+    // The fake writes its PID when it starts.
+    assert_eq!(fake.pid(), pid, "the CLI started again");
+    assert!(process_exists(pid), "the pin stopped the CLI");
+    let output = sandbox.api(
+        "pane.read",
+        serde_json::json!({"pane_id": pane_id, "source": "recent"}),
+    );
+    assert!(
+        output["read"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("saida da thread")),
+        "{output}"
+    );
+}
+
+// critério 27.2
+#[test]
+fn a_pinned_thread_keeps_its_id_and_its_state_in_the_thread_index() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let pane_id = running_thread(&sandbox, &fake);
+    let before = threads(&sandbox);
+
+    sandbox.cli(&["thread", "pin", "t1"]);
+
+    let after = threads(&sandbox);
+    assert_eq!(after.len(), 1, "{after:?}");
+    for field in ["id", "state", "agent", "channel", "pane_id", "session_id"] {
+        assert_eq!(after[0][field], before[0][field], "{field}: {after:?}");
+    }
+    assert_eq!(after[0]["state"], "active");
+    // The same thread: its turn ends it done, and its pane closes.
+    fake.finish_turn();
+    wait_for_thread_state(&sandbox, "done");
+    assert!(
+        wait_until(Duration::from_secs(10), || layout_pane(&sandbox, &pane_id)
+            .is_none()),
+        "the pane of the done thread is still in the layout"
+    );
+}
+
+// critério 27.3: the pane comes back with the session of herdr; the thread
+// is interrupted (#19), so its pane is a shell until `thread resume`.
+#[test]
+fn a_pinned_thread_comes_back_in_the_layout_after_a_restart() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let server = sandbox.start_server_with_env(&[fake.path_env()]);
+    running_thread(&sandbox, &fake);
+    sandbox.cli(&["thread", "pin", "t1"]);
+    sandbox.stop_server(server);
+    fs::remove_file(fake.out.join("args")).unwrap();
+
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+
+    let thread = wait_for_thread_state(&sandbox, "interrupted")[0].clone();
+    assert_eq!(thread["id"], "t1", "{thread}");
+    let panes = sandbox.api("pane.list", serde_json::json!({}))["panes"].clone();
+    let restored = panes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["label"] == "@chief · t1")
+        .unwrap_or_else(|| panic!("the pinned pane did not come back: {panes}"));
+    assert_ne!(restored["tab_id"], "", "{restored}");
+    assert!(
+        !wait_until(Duration::from_secs(1), || fake.out.join("args").exists()),
+        "the restore started the CLI of an interrupted thread"
+    );
+}
