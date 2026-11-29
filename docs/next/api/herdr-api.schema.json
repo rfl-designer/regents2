@@ -12500,6 +12500,13 @@
             },
             "updated_at": {
               "type": "string"
+            },
+            "worktree_path": {
+              "description": "Git worktree where a `worktree` thread runs, after its first start.\nIt stays after the thread ends.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

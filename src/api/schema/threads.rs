@@ -192,6 +192,10 @@ pub struct ThreadInfo {
     /// Where the thread runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<AgentIsolation>,
+    /// Git worktree where a `worktree` thread runs, after its first start.
+    /// It stays after the thread ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub state: ThreadState,
     /// Detected state of the agent CLI while the thread is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]

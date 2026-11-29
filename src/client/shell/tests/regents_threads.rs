@@ -17,6 +17,7 @@ fn thread(id: &str, agent: &str, channel: &str, state: ThreadState) -> ThreadInf
         opener_thread_id: None,
         depth: 0,
         isolation: None,
+        worktree_path: None,
         state,
         agent_status: None,
         end_reason: None,

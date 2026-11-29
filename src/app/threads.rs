@@ -27,11 +27,7 @@ use crate::regents::threads::{
 };
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 
-use crate::regents::{THREAD_ID_ENV_VAR, THREAD_TOKEN_ENV_VAR};
-
-/// Environment of a thread CLI: the stable workspace ID, next to
-/// `THREAD_ID_ENV_VAR`.
-const WORKSPACE_ID_ENV_VAR: &str = "REGENTS_WORKSPACE_ID";
+use crate::regents::{THREAD_ID_ENV_VAR, THREAD_TOKEN_ENV_VAR, WORKSPACE_ID_ENV_VAR};
 
 const PANE_CLOSED: &str = "its pane closed";
 /// Newest threads of each workspace in the thread index.
@@ -187,8 +183,7 @@ impl App {
             origin_message_id: Some(origin.id),
             opener_thread_id,
             depth,
-            // Worktree isolation is #24: every thread runs in the folder.
-            isolation: Isolation::Shared,
+            isolation: agent.isolation,
             session_id: adapter::new_session_id(agent.cli),
         };
         let now = time::OffsetDateTime::now_utc();
@@ -277,8 +272,19 @@ impl App {
             promoted.channel.clone(),
             promoted.turn,
         );
-        let started = queued_turn_argv(state_dir, &queued)
-            .and_then(|argv| self.start_thread(ws_idx, state_dir, promoted, &argv));
+        let workspace_stable_id = self.state.workspaces[ws_idx]
+            .folder
+            .as_ref()
+            .map(|binding| binding.id.clone())
+            .unwrap_or_default();
+        let started = thread_cwd(
+            state_dir,
+            &self.state.worktree_directory,
+            &workspace_stable_id,
+            &promoted,
+        )
+        .and_then(|cwd| Ok((queued_turn_argv(state_dir, &cwd, &queued)?, cwd)))
+        .and_then(|(argv, cwd)| self.start_thread(ws_idx, state_dir, promoted, cwd, &argv));
         let registry = threads::registry(state_dir);
         let body = match started {
             Ok(_) if resumed => {
@@ -442,20 +448,22 @@ impl App {
             .create(thread, time::OffsetDateTime::now_utc())
             .map_err(|err| err.to_string())?;
         let thread_id = thread.id.clone();
-        self.start_thread(ws_idx, state_dir, thread, argv)
+        let folder = state_dir.parent().unwrap_or(state_dir).to_path_buf();
+        self.start_thread(ws_idx, state_dir, thread, folder, argv)
             .inspect_err(|reason| {
                 record_state(&registry, &thread_id, ThreadState::Failed, Some(reason));
                 self.refresh_folder_threads();
             })
     }
 
-    /// Starts `argv` for the active thread `thread` in a background pane.
-    /// The error is why the CLI did not start.
+    /// Starts `argv` for the active thread `thread` in a background pane
+    /// that runs in `cwd`. The error is why the CLI did not start.
     fn start_thread(
         &mut self,
         ws_idx: usize,
         state_dir: &Path,
         thread: threads::ThreadRecord,
+        cwd: PathBuf,
         argv: &[String],
     ) -> Result<PaneId, String> {
         #[cfg(test)]
@@ -463,7 +471,6 @@ impl App {
             Some(prefix) => prefix.iter().chain(argv).cloned().collect::<Vec<_>>(),
             None => argv.to_vec(),
         };
-        let folder = state_dir.parent().unwrap_or(state_dir).to_path_buf();
         let workspace_stable_id = self.state.workspaces[ws_idx]
             .folder
             .as_ref()
@@ -479,7 +486,7 @@ impl App {
             (WORKSPACE_ID_ENV_VAR.to_owned(), workspace_stable_id),
         ];
         let title = Some(format!("@{} · {}", thread.agent, thread.id));
-        let launched = self.spawn_background_pane(ws_idx, folder, argv, env, title);
+        let launched = self.spawn_background_pane(ws_idx, cwd, argv, env, title);
         self.refresh_folder_threads();
         match launched {
             Ok((pane_id, terminal_id)) => {
@@ -650,10 +657,11 @@ impl App {
         }
         match record.isolation {
             Some(Isolation::Shared) => {}
-            // shortcut: no thread runs in a worktree yet; #24 resumes one in
-            // its own worktree and refuses one whose worktree is gone.
+            // The resumed turn runs in the same worktree (`thread_cwd`).
             Some(Isolation::Worktree) => {
-                return Err(not_resumed("worktree threads cannot resume yet"));
+                if !record.worktree.as_ref().is_some_and(|path| path.is_dir()) {
+                    return Err(not_resumed("its worktree is gone"));
+                }
             }
             None => return Err(not_resumed("the thread isolation is unknown")),
         }
@@ -1315,10 +1323,73 @@ fn read_message(channel: &Channel, id: u64) -> Option<Message> {
         .filter(|message| message.id == id)
 }
 
+/// Where the turn of `thread` runs: the workspace folder, or the git
+/// worktree of a worktree thread. The first turn creates the worktree, on a
+/// new branch `regents/<short workspace ID>/<agent>-<thread>` from the HEAD
+/// of the folder, under `worktrees` (the herdr worktree directory), and
+/// records it; a later turn runs in the same one.
+/// The worktree stays after the thread ends.
+fn thread_cwd(
+    state_dir: &Path,
+    worktrees: &Path,
+    workspace_id: &str,
+    thread: &ThreadRecord,
+) -> Result<PathBuf, String> {
+    let folder = state_dir.parent().unwrap_or(state_dir);
+    if thread.isolation != Some(Isolation::Worktree) {
+        return Ok(folder.to_path_buf());
+    }
+    if let Some(worktree) = &thread.worktree {
+        return if worktree.is_dir() {
+            Ok(worktree.clone())
+        } else {
+            Err(format!("its worktree {} is gone", worktree.display()))
+        };
+    }
+    let repo = crate::workspace::git_space_metadata(folder).ok_or(
+        "the agent runs in a git worktree, and the workspace folder is not a git repository",
+    )?;
+    // The workspace ID keeps apart repositories with the same name, and
+    // workspaces in subfolders of one repository, whose thread IDs repeat.
+    let short_id = workspace_id.get(..8).unwrap_or(workspace_id);
+    let branch = format!("regents/{short_id}/{}-{}", thread.agent, thread.id);
+    let space = format!("{}-{short_id}", repo.repo_name);
+    let checkout = crate::worktree::default_checkout_path(worktrees, &space, &branch);
+    if let Some(parent) = checkout.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    // shortcut: git runs on the server loop; move it to a worker, as
+    // `worktree.create` does, when a large checkout stalls the server.
+    // Always a new branch: an existing one holds the work of another thread.
+    let add = crate::worktree::build_worktree_add_new_branch_command(
+        &repo.repo_root,
+        &checkout,
+        &branch,
+        "HEAD",
+        false,
+    );
+    crate::worktree::run_worktree_command(&add)
+        .map_err(|err| format!("cannot create its git worktree: {err}"))?;
+    // A workspace in a subfolder of the repository runs in that subfolder.
+    let cwd = match folder.strip_prefix(&repo.repo_root) {
+        Ok(subfolder) if !subfolder.as_os_str().is_empty() => checkout.join(subfolder),
+        _ => checkout,
+    };
+    threads::registry(state_dir)
+        .set_worktree(&thread.id, &cwd)
+        .map_err(|err| err.to_string())?;
+    Ok(cwd)
+}
+
 /// The command line of the turn of `queued`, a thread as it left the
-/// queue: its prompt is made again from its anchor. A thread that ran
-/// before resumes its CLI session.
-fn queued_turn_argv(state_dir: &Path, queued: &ThreadRecord) -> Result<Vec<String>, String> {
+/// queue, in `cwd`: its prompt is made again from its anchor. A thread that
+/// ran before resumes its CLI session.
+fn queued_turn_argv(
+    state_dir: &Path,
+    cwd: &Path,
+    queued: &ThreadRecord,
+) -> Result<Vec<String>, String> {
     let (Some(channel_name), Some(anchor_id)) = (&queued.channel, queued.queued_message_id) else {
         return Err("the queued thread has no channel message".to_owned());
     };
@@ -1331,7 +1402,8 @@ fn queued_turn_argv(state_dir: &Path, queued: &ThreadRecord) -> Result<Vec<Strin
         .find(|definition| definition.name == queued.agent)
         .ok_or_else(|| format!("@{} is no longer an agent of the workspace", queued.agent))?;
     if let Some((file, text)) = adapter::agy_role_file(definition) {
-        let path = state_dir.parent().unwrap_or(state_dir).join(file);
+        // agy reads its agents in the folder where it runs.
+        let path = cwd.join(file);
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, text))
@@ -1388,6 +1460,7 @@ impl App {
                 opener_thread_id: None,
                 depth: 1,
                 isolation: Some(crate::regents::agents::Isolation::Shared),
+                worktree: None,
                 state: ThreadState::Active,
                 end_reason: None,
                 session_id: None,
@@ -2892,11 +2965,12 @@ contains = ["FAKE-WORKING"]
         }
     }
 
-    // Table: a worktree thread (#24), or one of an unknown isolation.
+    // Table: a worktree thread without its worktree (#24), or one of an
+    // unknown isolation.
     #[tokio::test]
-    async fn a_reply_to_a_worktree_thread_does_not_resume_it_yet() {
+    async fn a_reply_to_a_thread_without_its_worktree_does_not_resume_it() {
         let cases = [
-            ("'worktree'", "worktree threads cannot resume yet"),
+            ("'worktree'", "its worktree is gone"),
             ("NULL", "the thread isolation is unknown"),
         ];
         for (index, (isolation, reason)) in cases.into_iter().enumerate() {

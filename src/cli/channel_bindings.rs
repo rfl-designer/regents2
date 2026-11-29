@@ -201,7 +201,8 @@ pub(super) fn env_value(var: &str) -> Option<String> {
 /// Builds the request of a command run in `cwd`. Without `--workspace`, the
 /// workspace is the folder that holds `cwd`, so a command that an agent runs
 /// in its workspace posts there (ADR-0003: the folder is the identity). The
-/// server uses the active workspace when `cwd` is in no workspace folder.
+/// command of a thread in a folder of no workspace, as a git worktree, uses
+/// the workspace of the thread; else the server uses the active workspace.
 fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
     let mut request = projection::group_request(command(), &LEAVES, args)?;
     let workspace_id = match &mut request.method {
@@ -214,9 +215,16 @@ fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
         _ => return Ok(request),
     };
     if workspace_id.is_none() {
-        *workspace_id = crate::regents::folder::folder_workspace_id(cwd);
+        *workspace_id = cwd_workspace_id(cwd);
     }
     Ok(request)
+}
+
+/// The workspace of a command without `--workspace`: the folder that holds
+/// `cwd`, else the workspace of the thread that runs the command.
+pub(super) fn cwd_workspace_id(cwd: &Path) -> Option<String> {
+    crate::regents::folder::folder_workspace_id(cwd)
+        .or_else(|| env_value(crate::regents::WORKSPACE_ID_ENV_VAR))
 }
 
 #[cfg(test)]

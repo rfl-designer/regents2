@@ -322,6 +322,9 @@ fn thread_info(record: ThreadRecord, pane_id: Option<String>) -> ThreadInfo {
         opener_thread_id: record.opener_thread_id,
         depth: record.depth,
         isolation: record.isolation.map(isolation_kind),
+        worktree_path: record
+            .worktree
+            .map(|path| path.to_string_lossy().into_owned()),
         end_reason: record.end_reason,
         state: match record.state {
             threads::ThreadState::Queued => ThreadState::Queued,
