@@ -312,6 +312,6 @@ fn fork_thread(state_dir: &Path, pending: &PendingMention) -> Option<NewThread> 
         depth: 1,
         // Worktree isolation is #24: every thread runs in the folder.
         isolation: Isolation::Shared,
-        session_id: Some(adapter::new_session_id()),
+        session_id: adapter::new_session_id(definition.cli),
     })
 }

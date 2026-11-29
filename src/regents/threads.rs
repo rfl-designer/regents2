@@ -709,6 +709,18 @@ impl ThreadRegistry {
         Ok(())
     }
 
+    /// Records the CLI session of the thread `id` once: codex and agy pick
+    /// their own session ID after the thread starts (#22).
+    pub(crate) fn record_session(&self, id: &str, session_id: &str) -> Result<(), ThreadError> {
+        let row = parse_id(id)?;
+        let connection = store::open_writable(&self.path, &SCHEMA)?;
+        connection.execute(
+            "UPDATE threads SET session_id = ?1 WHERE id = ?2 AND session_id IS NULL",
+            params![session_id, row],
+        )?;
+        Ok(())
+    }
+
     /// Records a new state. `end_reason` says why a thread ended without
     /// being done.
     pub(crate) fn set_state(

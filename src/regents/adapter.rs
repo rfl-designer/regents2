@@ -1,10 +1,11 @@
 //! CLI adapters (Regents): they turn an agent definition and the prompt of a
 //! thread turn into the command line of the agent CLI (a new session or a
 //! resumed one), and read the last reply of a thread turn from the CLI
-//! session. Only `last_reply` and `has_session` read files. Only the claude
-//! adapter exists in this slice.
+//! session. Only `last_reply` and `has_session` read files. claude takes a
+//! session ID from Regents; codex and agy pick their own, and the herdr
+//! integration of the CLI reports it from the thread pane (#22).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::agents::{AgentCli, AgentDefinition};
 use super::channel::{AuthorKind, Message};
@@ -25,9 +26,41 @@ pub(crate) struct TurnReply {
     pub(crate) text: Option<String>,
 }
 
+/// Where each agent CLI keeps its sessions: `~/.claude`, `~/.codex` and
+/// `~/.gemini/antigravity-cli`.
+#[derive(Debug, Default)]
+pub(crate) struct CliHomes {
+    pub(crate) claude: Option<PathBuf>,
+    pub(crate) codex: Option<PathBuf>,
+    pub(crate) agy: Option<PathBuf>,
+}
+
+impl CliHomes {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            claude: crate::integration::claude_dir().ok(),
+            codex: crate::integration::codex_dir().ok(),
+            agy: crate::integration::home_dir()
+                .ok()
+                .map(|home| home.join(".gemini").join("antigravity-cli")),
+        }
+    }
+
+    pub(crate) fn get(&self, cli: AgentCli) -> Option<&Path> {
+        match cli {
+            AgentCli::Claude => self.claude.as_deref(),
+            AgentCli::Codex => self.codex.as_deref(),
+            AgentCli::Agy => self.agy.as_deref(),
+        }
+    }
+}
+
 /// The reply of the last turn of the CLI session `session_id`, from its
-/// transcript under `cli_home` (for claude, `~/.claude`). `None` when the
-/// session has no transcript or no turn.
+/// transcript under `cli_home`. `None` when the session has no transcript
+/// or no turn, and always for codex and agy: their screen reply is the
+/// reply.
+/// shortcut: codex rollouts and agy conversation databases are not read;
+/// parse them when the screen reply is not enough.
 pub(crate) fn last_reply(cli: AgentCli, session_id: &str, cli_home: &Path) -> Option<TurnReply> {
     match cli {
         AgentCli::Claude => claude_last_reply(
@@ -40,10 +73,52 @@ pub(crate) fn last_reply(cli: AgentCli, session_id: &str, cli_home: &Path) -> Op
 /// True when the CLI session `session_id` has a transcript under
 /// `cli_home`, so the CLI can resume it.
 pub(crate) fn has_session(cli: AgentCli, session_id: &str, cli_home: &Path) -> bool {
-    match cli {
-        AgentCli::Claude => claude_transcript(cli_home, session_id).is_some(),
-        AgentCli::Codex | AgentCli::Agy => false,
+    is_plain_session_id(session_id)
+        && match cli {
+            AgentCli::Claude => claude_transcript(cli_home, session_id).is_some(),
+            AgentCli::Codex => codex_rollout(cli_home, session_id),
+            AgentCli::Agy => cli_home
+                .join("conversations")
+                .join(format!("{session_id}.db"))
+                .is_file(),
+        }
+}
+
+/// True when `session_id` is `[A-Za-z0-9_-]+` and does not start with `-`.
+/// A pane report names codex and agy sessions: the ID becomes a file name
+/// and a CLI argument, so it cannot hold a path or read as a flag.
+pub(crate) fn is_plain_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && !session_id.starts_with('-')
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// codex keeps a session in `sessions/<year>/<month>/<day>/rollout-<time>-<session>.jsonl`,
+/// and compresses older ones to `.jsonl.zst`.
+fn codex_rollout(cli_home: &Path, session_id: &str) -> bool {
+    let suffix = format!("-{session_id}.jsonl");
+    let mut folders = vec![cli_home.join("sessions")];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                // After `rollout-`, the time has 19 bytes: `2026-11-28T14-26-27`.
+                .and_then(|name| name.strip_prefix("rollout-")?.get(19..))
+                .is_some_and(|rest| rest.strip_suffix(".zst").unwrap_or(rest) == suffix)
+            {
+                return true;
+            }
+        }
     }
+    false
 }
 
 /// claude keeps a session in `projects/<folder>/<session>.jsonl`; the
@@ -111,38 +186,105 @@ pub(crate) fn screen_reply(screen: &str) -> Option<String> {
     (!reply.is_empty()).then(|| reply.to_owned())
 }
 
-/// True when threads of `cli` can start: `launch_argv` and `resume_argv`
-/// give a command line.
-pub(crate) fn has_thread_adapter(cli: AgentCli) -> bool {
-    matches!(cli, AgentCli::Claude)
-}
-
-/// The command line of a new thread of `agent`, or `None` when the CLI of the
-/// agent has no adapter yet. `session_id` names the CLI session, so the thread
-/// can resume it later (`claude --resume <id>`).
-pub(crate) fn launch_argv(
-    agent: &AgentDefinition,
-    prompt: &str,
-    session_id: &str,
-) -> Option<Vec<String>> {
+/// The command line of a new thread of `agent`. For claude, `session_id`
+/// names the CLI session, so the thread can resume it later
+/// (`claude --resume <id>`); codex and agy pick their own ID.
+pub(crate) fn launch_argv(agent: &AgentDefinition, prompt: &str, session_id: &str) -> Vec<String> {
     match agent.cli {
-        AgentCli::Claude => Some(claude_argv(agent, prompt, "--session-id", session_id)),
-        AgentCli::Codex | AgentCli::Agy => None,
+        AgentCli::Claude => claude_argv(agent, prompt, "--session-id", session_id),
+        AgentCli::Codex => codex_argv(agent, prompt, None),
+        AgentCli::Agy => agy_argv(agent, prompt, None),
     }
 }
 
 /// The command line that resumes the CLI session `session_id` of a done
-/// thread of `agent` with `prompt`, or `None` when the CLI of the agent has
-/// no adapter yet.
-pub(crate) fn resume_argv(
-    agent: &AgentDefinition,
-    prompt: &str,
-    session_id: &str,
-) -> Option<Vec<String>> {
+/// thread of `agent` with `prompt`.
+pub(crate) fn resume_argv(agent: &AgentDefinition, prompt: &str, session_id: &str) -> Vec<String> {
     match agent.cli {
-        AgentCli::Claude => Some(claude_argv(agent, prompt, "--resume", session_id)),
-        AgentCli::Codex | AgentCli::Agy => None,
+        AgentCli::Claude => claude_argv(agent, prompt, "--resume", session_id),
+        AgentCli::Codex => codex_argv(agent, prompt, Some(session_id)),
+        AgentCli::Agy => agy_argv(agent, prompt, Some(session_id)),
     }
+}
+
+/// codex takes the role as `developer_instructions` (a `-c` override of
+/// its config, parsed as TOML), the model through `-m` and the prompt as
+/// the positional argument; `codex resume <id> <prompt>` resumes. Like
+/// claude, a resume passes the role and the model again.
+fn codex_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Vec<String> {
+    let mut argv = vec!["codex".to_owned()];
+    if resume.is_some() {
+        argv.push("resume".to_owned());
+    }
+    if !agent.role.is_empty() {
+        argv.push("-c".to_owned());
+        argv.push(format!(
+            "developer_instructions={}",
+            toml::Value::String(agent.role.clone())
+        ));
+    }
+    if let Some(model) = &agent.model {
+        argv.push("-m".to_owned());
+        argv.push(model.clone());
+    }
+    argv.extend(resume.map(str::to_owned));
+    argv.push(prompt.to_owned());
+    argv
+}
+
+/// agy has no flag for the role: it runs the custom agent of
+/// `agy_role_file` (`--agent`). `--conversation <id>` resumes, and
+/// `--prompt-interactive` starts an interactive session with the prompt.
+fn agy_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Vec<String> {
+    let mut argv = vec!["agy".to_owned()];
+    if let Some(session_id) = resume {
+        argv.push("--conversation".to_owned());
+        argv.push(session_id.to_owned());
+    }
+    if !agent.role.is_empty() {
+        argv.push("--agent".to_owned());
+        argv.push(agy_agent_name(agent));
+    }
+    if let Some(model) = &agent.model {
+        argv.push("--model".to_owned());
+        argv.push(model.clone());
+    }
+    argv.push("--prompt-interactive".to_owned());
+    argv.push(prompt.to_owned());
+    argv
+}
+
+fn agy_agent_name(agent: &AgentDefinition) -> String {
+    format!("regents-{}", agent.name)
+}
+
+/// The custom agent that gives an agy thread its role: the file, relative to
+/// the workspace folder, and its text (YAML front matter, then the role as
+/// the system prompt). `None` for other CLIs and for an empty role.
+/// Agent names are lowercase letters, digits, `-` and `_`, so the name needs
+/// no YAML quoting.
+pub(crate) fn agy_role_file(agent: &AgentDefinition) -> Option<(PathBuf, String)> {
+    if agent.cli != AgentCli::Agy || agent.role.is_empty() {
+        return None;
+    }
+    let name = agy_agent_name(agent);
+    let text = format!(
+        "---\n\
+         name: {name}\n\
+         description: Agente @{agent} do Regents. O Regents reescreve este arquivo a cada thread.\n\
+         mainAgent: true\n\
+         tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]\n\
+         ---\n\
+         {role}\n",
+        agent = agent.name,
+        role = agent.role,
+    );
+    Some((
+        Path::new(".agents")
+            .join("agents")
+            .join(format!("{name}.md")),
+        text,
+    ))
 }
 
 /// claude takes the role through `--append-system-prompt`, which keeps its
@@ -172,9 +314,14 @@ fn claude_argv(
     argv
 }
 
-/// A new random session ID: a version 4 UUID, the form that
-/// `claude --session-id` takes.
-pub(crate) fn new_session_id() -> String {
+/// The session ID of a new thread of `cli`: a new random version 4 UUID,
+/// the form that `claude --session-id` takes. `None` for codex and agy,
+/// which pick their own: the herdr integration reports it later.
+pub(crate) fn new_session_id(cli: AgentCli) -> Option<String> {
+    (cli == AgentCli::Claude).then(random_session_id)
+}
+
+fn random_session_id() -> String {
     let mut bytes = super::random_bytes(b"session");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -445,7 +592,7 @@ mod tests {
 
     #[test]
     fn claude_gets_the_role_the_model_the_session_and_the_prompt() {
-        let argv = launch_argv(&agent(AgentCli::Claude, Some("opus")), "o prompt", "sid").unwrap();
+        let argv = launch_argv(&agent(AgentCli::Claude, Some("opus")), "o prompt", "sid");
 
         assert_eq!(
             argv,
@@ -464,7 +611,7 @@ mod tests {
 
     #[test]
     fn a_resume_passes_the_session_the_role_and_the_model_again() {
-        let argv = resume_argv(&agent(AgentCli::Claude, Some("haiku")), "p", "sid").unwrap();
+        let argv = resume_argv(&agent(AgentCli::Claude, Some("haiku")), "p", "sid");
 
         assert_eq!(
             argv,
@@ -479,7 +626,6 @@ mod tests {
                 "p",
             ]
         );
-        assert_eq!(resume_argv(&agent(AgentCli::Codex, None), "p", "sid"), None);
     }
 
     #[test]
@@ -492,6 +638,39 @@ mod tests {
         assert!(has_session(AgentCli::Claude, "sid", &home.0));
         assert!(!has_session(AgentCli::Claude, "other", &home.0));
         assert!(!has_session(AgentCli::Codex, "sid", &home.0));
+    }
+
+    #[test]
+    fn codex_and_agy_sessions_exist_with_their_rollout_or_conversation() {
+        let home = crate::regents::store::TempFolder::new("adapter-cli-sessions");
+        let day = home.0.join("sessions").join("2026").join("11").join("28");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-11-28T14-26-27-01a2-ab19.jsonl"), "").unwrap();
+        std::fs::create_dir_all(home.0.join("conversations")).unwrap();
+        std::fs::write(home.0.join("conversations").join("80b9-0f0c.db"), "").unwrap();
+
+        assert!(has_session(AgentCli::Codex, "01a2-ab19", &home.0));
+        assert!(!has_session(AgentCli::Codex, "ab19", &home.0));
+        // codex compresses older rollouts.
+        std::fs::write(
+            day.join("rollout-2026-11-20T09-00-00-77c3-de45.jsonl.zst"),
+            "",
+        )
+        .unwrap();
+        assert!(has_session(AgentCli::Codex, "77c3-de45", &home.0));
+        // An ID that starts with `-` reads as a CLI flag, even with a rollout.
+        std::fs::write(day.join("rollout-2026-11-28T14-26-27---last.jsonl"), "").unwrap();
+        assert!(!has_session(AgentCli::Codex, "--last", &home.0));
+        assert!(is_plain_session_id("01a2-ab19"));
+        assert!(!is_plain_session_id("-x"));
+        assert!(!is_plain_session_id("a/b"));
+        assert!(has_session(AgentCli::Agy, "80b9-0f0c", &home.0));
+        assert!(!has_session(
+            AgentCli::Agy,
+            "../conversations/80b9-0f0c",
+            &home.0
+        ));
+        assert!(!has_session(AgentCli::Agy, "", &home.0));
     }
 
     #[test]
@@ -517,21 +696,84 @@ mod tests {
 
     #[test]
     fn claude_without_a_model_uses_its_default() {
-        let argv = launch_argv(&agent(AgentCli::Claude, None), "p", "sid").unwrap();
+        let argv = launch_argv(&agent(AgentCli::Claude, None), "p", "sid");
 
         assert!(!argv.contains(&"--model".to_owned()), "{argv:?}");
         assert_eq!(argv.last().map(String::as_str), Some("p"));
     }
 
+    // critério 22.3: codex takes the role as TOML developer_instructions,
+    // the model with -m, and the prompt last; a resume names the session.
     #[test]
-    fn codex_and_agy_have_no_adapter_yet() {
-        assert_eq!(launch_argv(&agent(AgentCli::Codex, None), "p", "sid"), None);
-        assert_eq!(launch_argv(&agent(AgentCli::Agy, None), "p", "sid"), None);
+    fn codex_gets_the_role_the_model_and_the_prompt_and_resumes_by_id() {
+        let mut codex = agent(AgentCli::Codex, Some("gpt-5.5"));
+        codex.role = "Papel com \"aspas\"\ne linha".into();
+
+        let launch = launch_argv(&codex, "o prompt", "ignorado");
+        let resume = resume_argv(&codex, "p", "sid");
+
+        let role = format!(
+            "developer_instructions={}",
+            toml::Value::String(codex.role.clone())
+        );
+        assert_eq!(launch, ["codex", "-c", &role, "-m", "gpt-5.5", "o prompt"]);
+        assert_eq!(
+            resume,
+            ["codex", "resume", "-c", &role, "-m", "gpt-5.5", "sid", "p"]
+        );
+        let parsed: toml::Table = toml::from_str(&launch[2]).unwrap();
+        assert_eq!(
+            parsed["developer_instructions"].as_str(),
+            Some(codex.role.as_str())
+        );
+        codex.role.clear();
+        codex.model = None;
+        assert_eq!(launch_argv(&codex, "p", "sid"), ["codex", "p"]);
     }
 
+    // critério 22.3: agy takes the role from its custom agent file, the model
+    // with --model, the prompt with --prompt-interactive.
+    #[test]
+    fn agy_gets_its_custom_agent_the_model_and_the_prompt_and_resumes_by_id() {
+        let agy = agent(AgentCli::Agy, Some("gemini-3-pro"));
+
+        assert_eq!(
+            launch_argv(&agy, "o prompt", "ignorado"),
+            [
+                "agy",
+                "--agent",
+                "regents-chief",
+                "--model",
+                "gemini-3-pro",
+                "--prompt-interactive",
+                "o prompt",
+            ]
+        );
+        assert_eq!(
+            resume_argv(&agy, "p", "sid")[..5],
+            ["agy", "--conversation", "sid", "--agent", "regents-chief"]
+        );
+        let (path, text) = agy_role_file(&agy).unwrap();
+        assert_eq!(path, Path::new(".agents/agents/regents-chief.md"));
+        assert!(text.starts_with("---\nname: regents-chief\n"), "{text}");
+        assert!(text.contains("\nmainAgent: true\n"), "{text}");
+        assert!(text.ends_with("---\nVocê é o Chief of Staff.\n"), "{text}");
+        let mut plain = agent(AgentCli::Agy, None);
+        plain.role.clear();
+        assert_eq!(agy_role_file(&plain), None);
+        assert_eq!(
+            launch_argv(&plain, "p", "s"),
+            ["agy", "--prompt-interactive", "p"]
+        );
+        assert_eq!(agy_role_file(&agent(AgentCli::Claude, None)), None);
+    }
+
+    // critério 22.3: only claude takes a session ID from Regents.
     #[test]
     fn a_session_id_is_a_version_4_uuid() {
-        let first = new_session_id();
+        assert_eq!(new_session_id(AgentCli::Codex), None);
+        assert_eq!(new_session_id(AgentCli::Agy), None);
+        let first = new_session_id(AgentCli::Claude).unwrap();
         let parts: Vec<&str> = first.split('-').collect();
 
         assert_eq!(
@@ -540,7 +782,7 @@ mod tests {
         );
         assert!(parts[2].starts_with('4'), "{first}");
         assert!(matches!(&parts[3][..1], "8" | "9" | "a" | "b"), "{first}");
-        assert_ne!(first, new_session_id());
+        assert_ne!(Some(first), new_session_id(AgentCli::Claude));
     }
 
     #[test]
