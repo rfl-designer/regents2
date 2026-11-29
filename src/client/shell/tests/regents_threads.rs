@@ -331,3 +331,45 @@ fn a_direct_conversation_lists_in_the_direct_group() {
     assert_eq!(row("@chief t2"), row("direct") + 1, "{lines:#?}");
     assert_eq!(row("@chief t1"), row("#geral") + 1, "{lines:#?}");
 }
+
+// critério 27.1 (ação no popup): the popup of a running thread has a pin
+// action on its top border, and a click on it asks the server to pin the
+// thread. A popup that shows no running thread has no pin action.
+#[test]
+fn the_pin_action_of_a_thread_popup_asks_the_server_to_pin_the_thread() {
+    let params = crate::api::schema::ThreadOpenParams {
+        workspace_id: Some("ws_1".into()),
+        thread_id: "t1".into(),
+    };
+    let running = || vec![thread("t1", "chief", "geral", ThreadState::Active)];
+    let mut state = state_with_threads(running(), surface_with_popup());
+    let mut projected = state.snapshot.as_deref().unwrap().clone();
+    projected.popup_thread = Some(params.clone());
+    state.set_snapshot(Box::new(projected));
+
+    let frame = state.compose(106, 30).expect("composed frame");
+    let pin = state.hits.popup_pin;
+    let popup = state.hits.popup.clone().expect("a popup hit");
+    let text: String = (pin.x..pin.right())
+        .map(|x| {
+            frame.cells[usize::from(pin.y) * frame.width as usize + usize::from(x)]
+                .symbol
+                .as_str()
+        })
+        .collect();
+    assert_eq!(text, " pin ");
+    assert_eq!(pin.y, popup.rect.y, "the action is on the top border");
+    let pinned = click(&mut state, pin.x + 1, pin.y);
+
+    assert_eq!(endpoint_methods(&pinned), [&Method::ThreadPin(params)]);
+
+    let mut other = state_with_threads(running(), surface_with_popup());
+    other.compose(106, 30).expect("composed frame");
+    assert_eq!(other.hits.popup_pin, Rect::default());
+    let clicked = click(&mut other, pin.x + 1, pin.y);
+    assert!(
+        endpoint_methods(&clicked).is_empty(),
+        "{:?}",
+        clicked.actions
+    );
+}

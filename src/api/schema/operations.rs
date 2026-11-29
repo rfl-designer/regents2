@@ -211,6 +211,7 @@ mod tests {
             "channel.open",
             "thread.open",
             "thread.direct.open",
+            "thread.pin",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

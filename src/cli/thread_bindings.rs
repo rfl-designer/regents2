@@ -21,7 +21,7 @@ use super::projection::{self, Input, Leaf, ParseError};
 /// `thread output`: the command that the popup of an ended thread runs.
 pub(crate) const OUTPUT_COMMAND: &str = "output";
 
-const THREAD_LEAVES: [Leaf; 6] = [
+const THREAD_LEAVES: [Leaf; 7] = [
     Leaf {
         name: "list",
         about: "List the threads of the workspace",
@@ -42,6 +42,13 @@ const THREAD_LEAVES: [Leaf; 6] = [
         id: "cli:thread:open",
         arguments: ThreadOpenProjection::arguments,
         method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadOpen),
+    },
+    Leaf {
+        name: "pin",
+        about: "Move a running thread, with its process, into the layout as a pane",
+        id: "cli:thread:pin",
+        arguments: ThreadOpenProjection::arguments,
+        method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadPin),
     },
     Leaf {
         name: "resume",
@@ -287,9 +294,10 @@ pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
 fn with_folder_workspace(mut request: Request, cwd: &Path) -> Result<Request, ParseError> {
     let workspace_id = match &mut request.method {
         Method::ThreadList(params) => &mut params.workspace_id,
-        Method::ThreadOpen(params) | Method::ThreadGet(params) | Method::ThreadResume(params) => {
-            &mut params.workspace_id
-        }
+        Method::ThreadOpen(params)
+        | Method::ThreadGet(params)
+        | Method::ThreadResume(params)
+        | Method::ThreadPin(params) => &mut params.workspace_id,
         Method::ThreadAccept(params) | Method::ThreadFork(params) => &mut params.workspace_id,
         Method::AgentDefinitionList(params) => &mut params.workspace_id,
         Method::AgentDefinitionCreate(params) => &mut params.workspace_id,

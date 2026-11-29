@@ -1,6 +1,6 @@
 //! Thread and agent definition commands (Regents): `thread.list`,
 //! `thread.get`, `thread.open`, `thread.resume`, `thread.accept`, `thread.fork`,
-//! `thread.direct.open` and the `agent.definition.*` commands.
+//! `thread.direct.open`, `thread.pin` and the `agent.definition.*` commands.
 
 use crate::api::schema::{
     AgentApproval, AgentCliKind, AgentDefinitionAddFromLibraryParams, AgentDefinitionCreateParams,
@@ -10,6 +10,7 @@ use crate::api::schema::{
 };
 use crate::app::threads::ThreadPopupError;
 use crate::app::App;
+use crate::layout::PaneId;
 use crate::regents::agents::{self, AgentCli, AgentDefinition, Approval, Isolation};
 use crate::regents::pending::{self, Event, Refusal};
 use crate::regents::threads::{self, ThreadRecord};
@@ -310,34 +311,61 @@ impl App {
         }
     }
 
-    /// Interrupts the direct conversations and closes their panes, for a
-    /// live handoff (#26). `thread resume` opens each one again. The pane
-    /// that is the last one of its workspace stays as a shell: the handoff
-    /// does not close a workspace or ask for a confirmation.
-    pub(crate) fn close_direct_conversations_for_handoff(&mut self) {
-        for pane_id in self.interrupt_direct_conversations() {
-            let Some((ws_idx, pane)) = self.find_pane(pane_id) else {
-                continue;
-            };
-            if self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
-                let terminal_id = pane.attached_terminal_id.clone();
-                // The exit of the stopped CLI does not close the shell pane.
-                self.expected_thread_exits.insert(pane_id);
-                self.shutdown_terminal_runtime(terminal_id);
-                if !self.respawn_shell_for_launch_pane(pane_id, false) {
-                    tracing::warn!("cannot start a shell in the pane of a direct conversation");
-                }
-                continue;
+    /// Interrupts the threads that run in a pane of the layout, for a live
+    /// handoff, and stops their CLIs (#26, #27). `thread resume` resumes
+    /// each one. The pane of a direct conversation closes; the pane of a
+    /// pinned thread stays as a shell, as after a restart.
+    pub(crate) fn release_layout_threads_for_handoff(&mut self) {
+        for (pane_id, pinned) in self.interrupt_layout_threads() {
+            self.release_thread_layout_pane(pane_id, pinned);
+        }
+    }
+
+    /// Stops the CLI of a thread that no longer runs in the pane of the
+    /// layout `pane_id`. The pane closes, or stays as a shell when `keep` or
+    /// when it is the last pane of its workspace: the server does not close
+    /// a workspace or ask for a confirmation for a thread.
+    pub(crate) fn release_thread_layout_pane(&mut self, pane_id: PaneId, keep: bool) {
+        let Some((ws_idx, pane)) = self.find_pane(pane_id) else {
+            return;
+        };
+        if self.state.workspaces[ws_idx].is_background_pane(pane_id) {
+            return;
+        }
+        if keep || self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
+            let terminal_id = pane.attached_terminal_id.clone();
+            // The exit of the stopped CLI does not close the shell pane.
+            self.expected_thread_exits.insert(pane_id);
+            self.shutdown_terminal_runtime(terminal_id);
+            if !self.respawn_shell_for_launch_pane(pane_id, false) {
+                tracing::warn!("cannot start a shell in the pane of a thread");
             }
-            let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-                continue;
-            };
-            let target = crate::api::schema::PaneTarget {
-                pane_id: public_pane_id,
-            };
-            if let Err(response) = self.close_pane(String::new(), &target) {
-                tracing::warn!(%response, "cannot close the pane of a direct conversation");
-            }
+            return;
+        }
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return;
+        };
+        let target = crate::api::schema::PaneTarget {
+            pane_id: public_pane_id,
+        };
+        if let Err(response) = self.close_pane(String::new(), &target) {
+            tracing::warn!(%response, "cannot close the pane of a thread");
+        }
+    }
+
+    /// `thread.pin`: moves a running thread into the layout (#27). The
+    /// result is the thread as `thread.get` shows it.
+    pub(super) fn handle_thread_pin(&mut self, id: String, params: ThreadOpenParams) -> String {
+        let pinned = self
+            .folder_state_dir(params.workspace_id.clone())
+            .and_then(|(_, state_dir)| {
+                self.pin_thread(&state_dir, params.thread_id.trim())
+                    .map_err(|(code, message)| error_body(code, message))
+            })
+            .and_then(|()| self.get_thread(params));
+        match pinned {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
         }
     }
 

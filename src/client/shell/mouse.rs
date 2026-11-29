@@ -914,6 +914,22 @@ impl ClientShellState {
             return;
         }
         if let Some(hit) = self.hits.popup.clone() {
+            let popup_thread = self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.popup_thread.clone())
+                .filter(|_| super::contains(self.hits.popup_pin, point));
+            if let Some(thread) = popup_thread {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    // Regents (#27): the pin action moves the thread into the
+                    // layout, and the server closes the popup.
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::ThreadPin(thread),
+                        outcome,
+                    );
+                }
+                return;
+            }
             let thread_popup = self
                 .snapshot
                 .as_deref()

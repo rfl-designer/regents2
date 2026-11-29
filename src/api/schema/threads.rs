@@ -1,6 +1,6 @@
 //! Regents threads and agent definitions: `thread.list`, `thread.get`, `thread.open`,
 //! `thread.resume`,
-//! `thread.accept`, `thread.fork`, `thread.direct.open` and
+//! `thread.accept`, `thread.fork`, `thread.direct.open`, `thread.pin` and
 //! `agent.definition.list`, `agent.definition.create`,
 //! `agent.definition.remove`, `agent.definition.library.list` and
 //! `agent.definition.add_from_library` (ADR-0004). `agent.*` without `definition` is

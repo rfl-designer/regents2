@@ -97,6 +97,8 @@ pub(super) struct ShellHitMap {
     pub(super) tabs: Vec<(Rect, String)>,
     pub(super) panes: Vec<PaneHit>,
     pub(super) popup: Option<PaneHit>,
+    /// Regents: the pin action on the border of a running thread popup (#27).
+    pub(super) popup_pin: Rect,
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
     /// Regents: the thread rows of the agents section, with the workspace and

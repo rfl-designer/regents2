@@ -163,6 +163,7 @@ operations::define_operations! {
     ThreadAccept(ThreadDecisionParams) => "thread.accept", false, false;
     ThreadFork(ThreadDecisionParams) => "thread.fork", false, false;
     ThreadDirectOpen(ThreadDirectOpenParams) => "thread.direct.open", true, false;
+    ThreadPin(ThreadOpenParams) => "thread.pin", true, true;
     AgentDefinitionList(AgentDefinitionListParams) => "agent.definition.list", false, false;
     ChannelOpen(ChannelOpenParams) => "channel.open", true, true;
     ChannelCreate(ChannelCreateParams) => "channel.create", false, false;

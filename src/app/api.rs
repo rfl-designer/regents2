@@ -1298,6 +1298,9 @@ impl App {
             Method::ThreadResume(params) => {
                 return self.handle_thread_resume(request.id, params);
             }
+            Method::ThreadPin(params) => {
+                return self.handle_thread_pin(request.id, params);
+            }
             Method::ThreadAccept(params) => {
                 return self.handle_thread_decision(
                     request.id,

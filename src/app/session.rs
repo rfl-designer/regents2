@@ -53,7 +53,7 @@ impl App {
                 &self.state.workspaces,
                 &self.state.channel_views,
             );
-            self.forget_direct_conversations_in_snapshot(&mut snapshot);
+            self.forget_layout_thread_clis_in_snapshot(&mut snapshot);
             let history = self.persist_pane_history.then(|| {
                 crate::persist::capture_history(
                     &snapshot,
