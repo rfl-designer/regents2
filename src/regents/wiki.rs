@@ -2,11 +2,15 @@
 //! A file is copied there as an immutable original; a URL becomes a pending
 //! source, a `<name>.url` file with the URL on its one line, that the Chief
 //! of Staff downloads with the web tools of its CLI when it ingests it.
-//! No name in `raw/` is ever written twice.
+//! No name in `raw/` is ever written twice. The wiki lint (#29) checks the
+//! links, the index and the sources without an LLM.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use crate::api::schema::{WikiLintProblem, WikiLintProblemKind};
 
 /// The folder of the sources, relative to `.regents/wiki/`.
 pub(crate) const RAW_DIR: &str = "raw";
@@ -133,6 +137,184 @@ fn create_unique(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     ))
 }
 
+/// The Markdown files of the wiki that are no page.
+const INDEX: &str = "index.md";
+const LOG: &str = "log.md";
+const SCHEMA: &str = "SCHEMA.md";
+
+/// The problems of the wiki in `wiki`: broken links of the pages and of the
+/// index, orphan pages, pages that the index does not list, and sources in
+/// `raw/` that `log.md` does not name. Pages are the `.md` files of `wiki`.
+pub(crate) fn lint(wiki: &Path) -> io::Result<Vec<WikiLintProblem>> {
+    let mut pages = Vec::new();
+    for entry in std::fs::read_dir(wiki)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.file_type()?.is_file()
+            && name.ends_with(".md")
+            && ![INDEX, LOG, SCHEMA].contains(&name.as_str())
+        {
+            pages.push(name);
+        }
+    }
+    pages.sort();
+    let problem = |kind, path: &str, target: Option<&str>| WikiLintProblem {
+        kind,
+        path: path.to_owned(),
+        target: target.map(str::to_owned),
+    };
+    let mut broken = Vec::new();
+    let mut linked = HashSet::new();
+    let mut indexed = HashSet::new();
+    for source in std::iter::once(INDEX).chain(pages.iter().map(String::as_str)) {
+        let text = read_or_empty(&wiki.join(source))?;
+        for target in links(&text) {
+            let path = target.strip_prefix("./").unwrap_or(target);
+            if !wiki.join(path).exists() {
+                broken.push(problem(
+                    WikiLintProblemKind::BrokenLink,
+                    source,
+                    Some(target),
+                ));
+            } else if source == INDEX {
+                indexed.insert(path.to_owned());
+            } else if path != source {
+                linked.insert(path.to_owned());
+            }
+        }
+    }
+    let mut problems = broken;
+    // One page has no other page that could link to it.
+    if pages.len() > 1 {
+        problems.extend(
+            pages
+                .iter()
+                .filter(|page| !linked.contains(*page))
+                .map(|page| problem(WikiLintProblemKind::OrphanPage, page, None)),
+        );
+    }
+    problems.extend(
+        pages
+            .iter()
+            .filter(|page| !indexed.contains(*page))
+            .map(|page| problem(WikiLintProblemKind::PageNotInIndex, page, None)),
+    );
+    let log = read_or_empty(&wiki.join(LOG))?;
+    let mut sources = Vec::new();
+    match std::fs::read_dir(wiki.join(RAW_DIR)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if entry.file_type()?.is_file() && !name.starts_with('.') && !names(&log, &name) {
+                    sources.push(name);
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    sources.sort();
+    problems.extend(sources.iter().map(|name| {
+        problem(
+            WikiLintProblemKind::PendingSource,
+            &format!("{RAW_DIR}/{name}"),
+            None,
+        )
+    }));
+    Ok(problems)
+}
+
+/// The report of the lint in a channel: it mentions `chief`.
+pub(crate) fn lint_report(chief: &str, problems: &[WikiLintProblem]) -> String {
+    let mut body = format!(
+        "@{chief} o lint da wiki encontrou {} problema(s). Corrija-os seguindo o SCHEMA.md:",
+        problems.len()
+    );
+    for problem in problems {
+        let path = &problem.path;
+        let line = match problem.kind {
+            WikiLintProblemKind::BrokenLink => format!(
+                "link quebrado em {path}: {}",
+                problem.target.as_deref().unwrap_or_default()
+            ),
+            WikiLintProblemKind::OrphanPage => {
+                format!("página órfã (nenhuma outra página liga a ela): {path}")
+            }
+            WikiLintProblemKind::PageNotInIndex => format!("página fora do index.md: {path}"),
+            WikiLintProblemKind::PendingSource => {
+                format!("fonte não ingerida (o log.md não cita o nome dela): {path}")
+            }
+            WikiLintProblemKind::Unknown => path.clone(),
+        };
+        body.push_str("\n- ");
+        body.push_str(&line);
+    }
+    body
+}
+
+/// A value that changes when a file under `wiki` is created, removed or
+/// written: the path, the size and the modification time of each file.
+pub(crate) fn fingerprint(wiki: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut files = Vec::new();
+    let mut dirs = vec![wiki.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                files.push((entry.path(), metadata.len(), metadata.modified().ok()));
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    files.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn read_or_empty(path: &Path) -> io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    }
+}
+
+/// The local targets of the Markdown links `[text](target)` in `text`,
+/// without an anchor or a title. A target with a scheme (`https:`,
+/// `mailto:`) is no file of the wiki.
+fn links(text: &str) -> Vec<&str> {
+    text.match_indices("](")
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 2..];
+            let target = rest[..rest.find(')')?].split_whitespace().next()?;
+            let target = target.trim_matches(['<', '>']).split('#').next()?;
+            (!target.is_empty() && !target.contains(':')).then_some(target)
+        })
+        .collect()
+}
+
+/// True when `text` has `name` as a whole file name: no letter, digit,
+/// `-` or `_` touches it, so `a.pdf` is not in `data.pdf`.
+fn names(text: &str, name: &str) -> bool {
+    let part = |ch: char| ch.is_alphanumeric() || ch == '-' || ch == '_';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + name.len()..].chars().next().is_some_and(part)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +401,103 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(std::fs::read_dir(wiki.join(RAW_DIR)).unwrap().count(), 0);
+        std::fs::remove_dir_all(wiki).unwrap();
+    }
+
+    fn write(wiki: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            std::fs::write(wiki.join(name), text).unwrap();
+        }
+    }
+
+    fn kinds(problems: &[WikiLintProblem]) -> Vec<(WikiLintProblemKind, &str, Option<&str>)> {
+        problems
+            .iter()
+            .map(|p| (p.kind, p.path.as_str(), p.target.as_deref()))
+            .collect()
+    }
+
+    // critério 29.1: a broken link, an orphan page, a page outside the index
+    // and a pending source, each once.
+    #[test]
+    fn the_lint_finds_the_four_problems_of_a_synthetic_tree() {
+        let wiki = temp_wiki("lint");
+        write(
+            &wiki,
+            &[
+                ("index.md", "# Índice\n\n- [A](a.md): a\n- [B](b.md): b\n"),
+                (
+                    "a.md",
+                    "# A\n\n[C](c.md) [falta](falta.md#x) [web](https://x.com/y.md)\n",
+                ),
+                ("b.md", "# B\n"),
+                (
+                    "c.md",
+                    "# C\n\n[A](./a.md \"título\") [fonte](raw/notas.pdf)\n",
+                ),
+                ("log.md", "# Log\n\n## 2026-11-29 ingestão raw/notas.pdf\n"),
+                ("SCHEMA.md", "[Deploy](deploy.md)\n"),
+            ],
+        );
+        std::fs::write(wiki.join("raw/notas.pdf"), "pdf").unwrap();
+        std::fs::write(wiki.join("raw/guia.url"), "https://x.com\n").unwrap();
+
+        let problems = lint(&wiki).unwrap();
+
+        assert_eq!(
+            kinds(&problems),
+            [
+                (WikiLintProblemKind::BrokenLink, "a.md", Some("falta.md")),
+                (WikiLintProblemKind::OrphanPage, "b.md", None),
+                (WikiLintProblemKind::PageNotInIndex, "c.md", None),
+                (WikiLintProblemKind::PendingSource, "raw/guia.url", None),
+            ]
+        );
+        let report = lint_report("chief", &problems);
+        assert!(report.starts_with("@chief "), "{report}");
+        assert_eq!(report.lines().count(), 5, "{report}");
+        std::fs::remove_dir_all(wiki).unwrap();
+    }
+
+    // critério 29.2: the new wiki and a wiki of one indexed page are sound.
+    #[test]
+    fn a_sound_wiki_has_no_problems() {
+        let wiki = temp_wiki("sound");
+        write(&wiki, &[("index.md", "# Índice\n"), ("log.md", "# Log\n")]);
+        assert_eq!(lint(&wiki).unwrap(), []);
+        write(
+            &wiki,
+            &[
+                ("index.md", "# Índice\n\n- [Deploy](deploy.md): passos\n"),
+                ("deploy.md", "# Deploy\n\nFonte: [guia](raw/guia.url)\n"),
+                (
+                    "log.md",
+                    "# Log\n\n## 2026-11-29 ingestão raw/guia.url\n- deploy.md\n",
+                ),
+            ],
+        );
+        std::fs::write(wiki.join("raw/guia.url"), "https://x.com\n").unwrap();
+        assert_eq!(lint(&wiki).unwrap(), []);
+        std::fs::remove_dir_all(wiki).unwrap();
+    }
+
+    #[test]
+    fn a_source_name_inside_another_name_is_no_ingestion() {
+        assert!(names("ingestão raw/notas.pdf.", "notas.pdf"));
+        assert!(!names("ingestão raw/minhas-notas.pdf", "notas.pdf"));
+        assert!(!names("ingestão raw/notas.pdf2", "notas.pdf"));
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_a_new_or_removed_file() {
+        let wiki = temp_wiki("fingerprint");
+        let before = fingerprint(&wiki);
+        assert_eq!(fingerprint(&wiki), before);
+        std::fs::write(wiki.join("raw/x.url"), "https://x.com\n").unwrap();
+        let added = fingerprint(&wiki);
+        assert_ne!(added, before);
+        std::fs::remove_file(wiki.join("raw/x.url")).unwrap();
+        assert_eq!(fingerprint(&wiki), before);
         std::fs::remove_dir_all(wiki).unwrap();
     }
 }

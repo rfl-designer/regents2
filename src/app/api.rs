@@ -1348,6 +1348,9 @@ impl App {
             Method::WikiAdd(params) => {
                 return self.handle_wiki_add(request.id, params);
             }
+            Method::WikiLint(params) => {
+                return self.handle_wiki_lint(request.id, params);
+            }
             _ => {
                 return responses::encode_error(
                     request.id,

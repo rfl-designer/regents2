@@ -355,6 +355,14 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
+    /// The result of the wiki lint. `message_id` is the report in `#geral`,
+    /// absent when the wiki has no problems and nothing was posted.
+    WikiLinted {
+        workspace_id: String,
+        problems: Vec<super::wiki::WikiLintProblem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<u64>,
+    },
     /// The channel `from` is now `channel`, with the same history.
     ChannelRenamed {
         workspace_id: String,

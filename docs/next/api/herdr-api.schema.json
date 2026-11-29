@@ -5122,6 +5122,33 @@
           ],
           "type": "object"
         },
+        "WikiLintParams": {
+          "description": "`wiki.lint` (#29): checks the wiki without an LLM. With problems, the\nserver posts a report in `#geral` that mentions the Chief of Staff.",
+          "properties": {
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`: the\nreport is a post of its delegation chain. Absent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the wiki: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "WorkspaceAddParams": {
           "properties": {
             "focus": {
@@ -7523,6 +7550,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/WikiAddParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "wiki.lint",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WikiLintParams"
             }
           },
           "required": [
@@ -12323,6 +12366,38 @@
               "type": "object"
             },
             {
+              "description": "The result of the wiki lint. `message_id` is the report in `#geral`,\nabsent when the wiki has no problems and nothing was posted.",
+              "properties": {
+                "message_id": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "problems": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/WikiLintProblem"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "wiki_linted",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "problems"
+              ],
+              "type": "object"
+            },
+            {
               "description": "The channel `from` is now `channel`, with the same history.",
               "properties": {
                 "channel": {
@@ -12784,6 +12859,59 @@
             {
               "const": "unknown",
               "description": "A state that this client does not know.",
+              "type": "string"
+            }
+          ]
+        },
+        "WikiLintProblem": {
+          "description": "A problem of the wiki. `path` is relative to `.regents/wiki/`: the page,\nor the source in `raw/`.",
+          "properties": {
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/WikiLintProblemKind"
+            },
+            "path": {
+              "type": "string"
+            },
+            "target": {
+              "description": "The link of a broken link.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        "WikiLintProblemKind": {
+          "description": "The kind of a problem that the wiki lint found.",
+          "oneOf": [
+            {
+              "const": "broken_link",
+              "description": "A page links to a file that does not exist: `target`.",
+              "type": "string"
+            },
+            {
+              "const": "orphan_page",
+              "description": "No other page links to the page.",
+              "type": "string"
+            },
+            {
+              "const": "page_not_in_index",
+              "description": "`index.md` does not list the page.",
+              "type": "string"
+            },
+            {
+              "const": "pending_source",
+              "description": "No ingestion in `log.md` names the source.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A kind that this client does not know.",
               "type": "string"
             }
           ]

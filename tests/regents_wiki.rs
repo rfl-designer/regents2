@@ -1,5 +1,7 @@
 //! Wiki sources (ticket #28): `regents wiki add` copies a file into
-//! `.regents/wiki/raw/` or records a URL there as a pending source.
+//! `.regents/wiki/raw/` or records a URL there as a pending source. The wiki
+//! lint (#29) runs on `regents wiki lint` and at the end of a thread of the
+//! Chief of Staff that changed the wiki.
 
 #![cfg(unix)]
 
@@ -7,9 +9,12 @@ mod regents_support;
 pub mod support;
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use regents_support::Sandbox;
+use regents_support::{wait_until, Sandbox, REGENTS_BIN};
+use serde_json::Value;
 
 fn add_workspace(sandbox: &Sandbox, name: &str) -> PathBuf {
     let folder = sandbox.folder(name);
@@ -85,4 +90,225 @@ fn wiki_add_of_a_missing_file_writes_nothing() {
             .count(),
         0
     );
+}
+
+/// A fake `claude` CLI: it reports `working`, runs the shell script
+/// `edit-<thread id>` (or `edit-all`) of its output folder in the workspace
+/// folder when it exists, and exits, so its thread ends done.
+struct FakeChief {
+    bin: PathBuf,
+    out: PathBuf,
+}
+
+impl FakeChief {
+    fn install(sandbox: &Sandbox) -> Self {
+        let bin = sandbox.base.join("bin");
+        let out = sandbox.base.join("fake");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+out='{out}'
+'{regents}' pane report-agent "$HERDR_PANE_ID" --source custom:fake-claude --agent claude --state working > /dev/null
+for edit in "$out/edit-$REGENTS_THREAD_ID" "$out/edit-all"; do
+  [ -f "$edit" ] && sh "$edit"
+done
+"#,
+            out = out.display(),
+            regents = REGENTS_BIN,
+        );
+        let path = bin.join("claude");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { bin, out }
+    }
+
+    fn path_env(&self) -> (&'static str, String) {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        ("PATH", format!("{}:{inherited}", self.bin.display()))
+    }
+
+    /// The thread `thread` (or `all` threads) runs `script` in the workspace folder.
+    fn edit(&self, thread: &str, script: &str) {
+        fs::write(self.out.join(format!("edit-{thread}")), script).unwrap();
+    }
+}
+
+fn messages(sandbox: &Sandbox) -> Vec<Value> {
+    let read = sandbox.cli(&["channel", "read", "geral"]);
+    read["messages"].as_array().unwrap().clone()
+}
+
+fn lint_reports(sandbox: &Sandbox) -> Vec<Value> {
+    messages(sandbox)
+        .into_iter()
+        .filter(|m| m["author"]["kind"] == "system" && m["body"].as_str().unwrap().contains("lint"))
+        .collect()
+}
+
+fn threads(sandbox: &Sandbox) -> Vec<Value> {
+    sandbox.cli(&["thread", "list"])["threads"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Waits until `count` threads exist and none of them is queued or active.
+fn wait_for_ended_threads(sandbox: &Sandbox, count: usize) -> Vec<Value> {
+    let mut last = Vec::new();
+    let ended = wait_until(Duration::from_secs(20), || {
+        last = threads(sandbox);
+        last.len() == count
+            && last
+                .iter()
+                .all(|thread| thread["state"] != "active" && thread["state"] != "queued")
+    });
+    assert!(ended, "the threads did not end: {last:?}");
+    last
+}
+
+/// A wiki with one problem of each kind, as the lint orders them.
+fn write_synthetic_wiki(folder: &Path) {
+    let wiki = folder.join(".regents/wiki");
+    fs::write(
+        wiki.join("index.md"),
+        "# Índice\n\n- [A](a.md): a\n- [B](b.md): b\n",
+    )
+    .unwrap();
+    fs::write(wiki.join("a.md"), "# A\n\n[C](c.md) [falta](falta.md)\n").unwrap();
+    fs::write(wiki.join("b.md"), "# B\n").unwrap();
+    fs::write(wiki.join("c.md"), "# C\n\n[A](a.md)\n").unwrap();
+    fs::write(wiki.join("raw/guia.url"), "https://example.com\n").unwrap();
+}
+
+// critério 29.1
+#[test]
+fn wiki_lint_shows_the_four_problems_of_a_synthetic_tree() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    write_synthetic_wiki(&folder);
+
+    let linted = sandbox.cli_in(&folder, &["wiki", "lint"]);
+
+    assert_eq!(linted["type"], "wiki_linted", "{linted}");
+    assert_eq!(
+        linted["problems"],
+        serde_json::json!([
+            {"kind": "broken_link", "path": "a.md", "target": "falta.md"},
+            {"kind": "orphan_page", "path": "b.md"},
+            {"kind": "page_not_in_index", "path": "c.md"},
+            {"kind": "pending_source", "path": "raw/guia.url"},
+        ])
+    );
+    let reports = lint_reports(&sandbox);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["id"], linted["message_id"]);
+    for name in ["falta.md", "b.md", "c.md", "raw/guia.url"] {
+        assert!(
+            reports[0]["body"].as_str().unwrap().contains(name),
+            "{reports:?}"
+        );
+    }
+}
+
+// critério 29.2
+#[test]
+fn wiki_lint_of_a_sound_wiki_posts_nothing() {
+    let sandbox = Sandbox::new();
+    let _server = sandbox.start_server();
+    let folder = add_workspace(&sandbox, "projeto");
+    let wiki = folder.join(".regents/wiki");
+    fs::write(
+        wiki.join("index.md"),
+        "# Índice\n\n- [Deploy](deploy.md): passos\n",
+    )
+    .unwrap();
+    fs::write(wiki.join("deploy.md"), "# Deploy\n\n[guia](raw/guia.url)\n").unwrap();
+    fs::write(wiki.join("raw/guia.url"), "https://example.com\n").unwrap();
+    fs::write(
+        wiki.join("log.md"),
+        "# Log\n\n## 2026-11-29 ingestão raw/guia.url\n",
+    )
+    .unwrap();
+
+    let linted = sandbox.cli_in(&folder, &["wiki", "lint"]);
+
+    assert_eq!(linted["type"], "wiki_linted", "{linted}");
+    assert_eq!(linted["problems"], serde_json::json!([]));
+    assert!(linted.get("message_id").is_none(), "{linted}");
+    assert_eq!(messages(&sandbox), Vec::<Value>::new());
+    assert_eq!(threads(&sandbox), Vec::<Value>::new());
+}
+
+// critérios 29.3 e 29.4
+#[test]
+fn a_chief_thread_that_changed_the_wiki_lints_it_and_the_report_opens_a_chief_thread() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let _folder = add_workspace(&sandbox, "projeto");
+    // t1 writes a page outside the index; t2, the thread of the report,
+    // changes nothing.
+    fake.edit("t1", "printf '# Nova\\n' > .regents/wiki/nova.md\n");
+
+    sandbox.cli(&[
+        "channel", "post", "geral", "@chief", "escreva", "a", "página",
+    ]);
+    let ended = wait_for_ended_threads(&sandbox, 2);
+
+    // critério 29.4: a system message of t1 mentions the Chief of Staff and
+    // opens its thread t2, one level deeper in the chain of t1.
+    let reports = lint_reports(&sandbox);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report["origin_thread_id"], "t1", "{report}");
+    assert_eq!(report["mentions"], serde_json::json!(["chief"]), "{report}");
+    assert!(
+        report["body"].as_str().unwrap().starts_with("@chief "),
+        "{report}"
+    );
+    assert!(
+        report["body"].as_str().unwrap().contains("nova.md"),
+        "{report}"
+    );
+    let t2 = ended.iter().find(|thread| thread["id"] == "t2").unwrap();
+    assert_eq!(t2["agent"], "chief", "{t2}");
+    assert_eq!(t2["origin_message_id"], report["id"], "{t2}");
+    // critério 29.3: t2 did not change the wiki, so no second report, although
+    // the wiki still has the problem.
+    assert!(!wait_until(Duration::from_millis(500), || lint_reports(
+        &sandbox
+    )
+    .len()
+        > 1));
+    assert_eq!(threads(&sandbox).len(), 2);
+}
+
+// The guard against a loop: every report thread changes the wiki and leaves
+// a problem, and the chain of reports stops at `max_delegation_depth` (3).
+#[test]
+fn a_chain_of_lint_reports_stops_at_the_delegation_depth() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let _folder = add_workspace(&sandbox, "projeto");
+    fake.edit(
+        "all",
+        "printf '# Nova\\n' > \".regents/wiki/nova-$REGENTS_THREAD_ID.md\"\n",
+    );
+
+    sandbox.cli(&["channel", "post", "geral", "@chief", "escreva"]);
+    wait_for_ended_threads(&sandbox, 3);
+
+    let refused = wait_until(Duration::from_secs(10), || {
+        messages(&sandbox).iter().any(|m| {
+            m["author"]["kind"] == "system"
+                && m["body"].as_str().unwrap().contains("max_delegation_depth")
+        })
+    });
+    assert!(refused, "{:?}", messages(&sandbox));
+    assert_eq!(lint_reports(&sandbox).len(), 3);
+    assert_eq!(threads(&sandbox).len(), 3);
 }

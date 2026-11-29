@@ -1,12 +1,12 @@
-//! `regents wiki add` (Regents wiki, #28). The CLI sends a file as an
-//! absolute path, so the server copies the file that the caller named in its
-//! own working directory.
+//! `regents wiki add` (Regents wiki, #28) and `regents wiki lint` (#29). The
+//! CLI sends a file as an absolute path, so the server copies the file that
+//! the caller named in its own working directory.
 
 use std::path::Path;
 
 use clap::Command;
 
-use crate::api::schema::wiki::WikiAddProjection;
+use crate::api::schema::wiki::{WikiAddProjection, WikiLintProjection};
 use crate::api::schema::{Method, Request};
 
 use super::projection::{self, Input, Leaf, ParseError};
@@ -20,18 +20,28 @@ pub(crate) fn source() -> Input<String> {
     .value_name("FILE_OR_URL")
 }
 
-const LEAVES: [Leaf; 1] = [Leaf {
-    name: "add",
-    about: "Add a source to the wiki: copy a file into raw/, or record a URL as a pending source \
-            (you or the Chief of Staff only)",
-    id: "cli:wiki:add",
-    arguments: WikiAddProjection::arguments,
-    method: |matches| WikiAddProjection::from_matches(matches).map(Method::WikiAdd),
-}];
+const LEAVES: [Leaf; 2] = [
+    Leaf {
+        name: "add",
+        about: "Add a source to the wiki: copy a file into raw/, or record a URL as a pending \
+                source (you or the Chief of Staff only)",
+        id: "cli:wiki:add",
+        arguments: WikiAddProjection::arguments,
+        method: |matches| WikiAddProjection::from_matches(matches).map(Method::WikiAdd),
+    },
+    Leaf {
+        name: "lint",
+        about: "Check the wiki: broken links, orphan pages, pages outside index.md and sources \
+                not ingested. With problems, post a report to #geral for the Chief of Staff",
+        id: "cli:wiki:lint",
+        arguments: WikiLintProjection::arguments,
+        method: |matches| WikiLintProjection::from_matches(matches).map(Method::WikiLint),
+    },
+];
 
 pub(crate) fn command() -> Command {
     Command::new("wiki")
-        .about("Add sources to the wiki of the workspace over the socket API")
+        .about("Add sources to the wiki of the workspace and check it over the socket API")
         .subcommand_required(true)
         .subcommands(LEAVES.iter().map(Leaf::command))
 }
@@ -39,10 +49,16 @@ pub(crate) fn command() -> Command {
 pub(crate) fn request(args: &[String]) -> Result<Request, ParseError> {
     let cwd = std::env::current_dir().map_err(ParseError::Io)?;
     let mut request = request_in(args, &cwd)?;
-    if let Method::WikiAdd(params) = &mut request.method {
-        params.thread_id = super::channel_bindings::env_value(crate::regents::THREAD_ID_ENV_VAR);
-        params.thread_token =
-            super::channel_bindings::env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
+    let thread_id = super::channel_bindings::env_value(crate::regents::THREAD_ID_ENV_VAR);
+    let thread_token = super::channel_bindings::env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
+    match &mut request.method {
+        Method::WikiAdd(params) => {
+            (params.thread_id, params.thread_token) = (thread_id, thread_token)
+        }
+        Method::WikiLint(params) => {
+            (params.thread_id, params.thread_token) = (thread_id, thread_token)
+        }
+        _ => {}
     }
     Ok(request)
 }
@@ -51,13 +67,19 @@ pub(crate) fn request(args: &[String]) -> Result<Request, ParseError> {
 /// holds `cwd` (as for `channel`), and a file path becomes absolute.
 fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
     let mut request = projection::group_request(command(), &LEAVES, args)?;
-    if let Method::WikiAdd(params) = &mut request.method {
-        if params.workspace_id.is_none() {
+    match &mut request.method {
+        Method::WikiAdd(params) => {
+            if params.workspace_id.is_none() {
+                params.workspace_id = super::channel_bindings::cwd_workspace_id(cwd);
+            }
+            if !crate::regents::wiki::is_url(params.source.trim()) {
+                params.source = cwd.join(&params.source).to_string_lossy().into_owned();
+            }
+        }
+        Method::WikiLint(params) if params.workspace_id.is_none() => {
             params.workspace_id = super::channel_bindings::cwd_workspace_id(cwd);
         }
-        if !crate::regents::wiki::is_url(params.source.trim()) {
-            params.source = cwd.join(&params.source).to_string_lossy().into_owned();
-        }
+        _ => {}
     }
     Ok(request)
 }
