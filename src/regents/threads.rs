@@ -70,6 +70,9 @@ const SCHEMA: store::Schema = store::Schema {
         // Version 5: delegation (#18). A thread that a human opened has
         // depth 1, and before #18 a human opened every thread.
         "UPDATE threads SET depth = 1 WHERE depth = 0;",
+        // Version 6: the git worktree of a thread with `isolation =
+        // 'worktree'` (#24), after its first start.
+        "ALTER TABLE threads ADD COLUMN worktree TEXT;",
     ],
 };
 
@@ -179,6 +182,8 @@ pub(crate) struct ThreadRecord {
     pub(crate) opener_thread_id: Option<String>,
     pub(crate) depth: u32,
     pub(crate) isolation: Option<Isolation>,
+    /// The git worktree where a worktree thread runs, after its first start.
+    pub(crate) worktree: Option<PathBuf>,
     pub(crate) state: ThreadState,
     /// Why the thread ended, when it did not end done.
     pub(crate) end_reason: Option<String>,
@@ -309,6 +314,7 @@ impl ThreadRegistry {
             opener_thread_id: thread.opener_thread_id,
             depth: thread.depth,
             isolation: Some(thread.isolation),
+            worktree: None,
             state: ThreadState::Active,
             end_reason: None,
             session_id: thread.session_id,
@@ -743,6 +749,17 @@ impl ThreadRegistry {
         Ok(())
     }
 
+    /// Records `path`, the git worktree where the thread `id` runs.
+    pub(crate) fn set_worktree(&self, id: &str, path: &Path) -> Result<(), ThreadError> {
+        let row = parse_id(id)?;
+        let connection = store::open_writable(&self.path, &SCHEMA)?;
+        connection.execute(
+            "UPDATE threads SET worktree = ?1 WHERE id = ?2",
+            params![path.to_string_lossy(), row],
+        )?;
+        Ok(())
+    }
+
     /// Moves the threads of the channel `from` to the channel `to`, after
     /// a rename of the channel. Without a registry file there is none.
     pub(crate) fn rename_channel(&self, from: &str, to: &str) -> Result<(), ThreadError> {
@@ -779,7 +796,7 @@ impl ThreadRegistry {
         let mut statement = connection.prepare(&format!(
             "SELECT id, agent, cli, origin_kind, channel, origin_message_id, opener_thread_id,
                     depth, isolation, state, end_reason, session_id, created_at, updated_at,
-                    turn, turn_message_id, queued_message_id,
+                    turn, turn_message_id, queued_message_id, worktree,
                     CASE WHEN state = 'queued' THEN
                         (SELECT count(*) FROM threads AS ahead
                          WHERE ahead.state = 'queued' AND ahead.queue_seq <= threads.queue_seq)
@@ -814,7 +831,8 @@ impl ThreadRegistry {
                 queued_message_id: row
                     .get::<_, Option<i64>>(16)?
                     .and_then(|id| u64::try_from(id).ok()),
-                queue_position: row.get(17)?,
+                worktree: row.get::<_, Option<String>>(17)?.map(PathBuf::from),
+                queue_position: row.get(18)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1073,6 +1091,7 @@ mod tests {
                 opener_thread_id: None,
                 depth: 1,
                 isolation: Some(Isolation::Shared),
+                worktree: None,
                 state: ThreadState::Active,
                 end_reason: None,
                 session_id: Some("session-3".into()),

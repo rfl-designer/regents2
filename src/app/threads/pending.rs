@@ -12,7 +12,7 @@ use super::read_message;
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::regents::adapter;
-use crate::regents::agents::{self, AgentCli, Isolation};
+use crate::regents::agents::{self, AgentCli};
 use crate::regents::channel::{self, Message};
 use crate::regents::pending::{self, Effect, Event, Phase};
 use crate::regents::threads::{self, NewThread, PendingMention, ThreadOrigin, ThreadProgress};
@@ -310,8 +310,7 @@ fn fork_thread(state_dir: &Path, pending: &PendingMention) -> Option<NewThread> 
         origin_message_id: Some(pending.message_id),
         opener_thread_id: None,
         depth: 1,
-        // Worktree isolation is #24: every thread runs in the folder.
-        isolation: Isolation::Shared,
+        isolation: definition.isolation,
         session_id: adapter::new_session_id(definition.cli),
     })
 }

@@ -31,6 +31,10 @@ pub(crate) const THREAD_ID_ENV_VAR: &str = "REGENTS_THREAD_ID";
 /// records the thread agent as the author.
 pub(crate) const THREAD_TOKEN_ENV_VAR: &str = "REGENTS_THREAD_TOKEN";
 
+/// Environment of a thread CLI: the stable ID of its workspace. A command
+/// in a folder of no workspace, such as a git worktree, goes there.
+pub(crate) const WORKSPACE_ID_ENV_VAR: &str = "REGENTS_WORKSPACE_ID";
+
 /// Set by every server for its panes (`integration::apply_pane_base_env`):
 /// the executable of the server that launched the pane.
 const SERVER_BIN_PATH_ENV_VAR: &str = "HERDR_BIN_PATH";
