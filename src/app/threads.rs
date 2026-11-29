@@ -129,9 +129,7 @@ impl App {
             }
         };
         for agent in mentioned {
-            if let Err(err) =
-                self.admit_mention(ws_idx, state_dir, agent, message, delegation.clone())
-            {
+            if let Err(err) = self.admit_mention(state_dir, agent, message, delegation.clone()) {
                 tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
             }
         }
@@ -152,7 +150,7 @@ impl App {
     ) {
         match agents.iter().find(|agent| agent.name == name) {
             Some(agent) => {
-                if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message, (None, 1)) {
+                if let Err(err) = self.admit_mention(state_dir, agent, message, (None, 1)) {
                     tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
                 }
             }
@@ -176,23 +174,11 @@ impl App {
     /// `(opener, depth)` places a new thread in its delegation chain.
     fn admit_mention(
         &mut self,
-        ws_idx: usize,
         state_dir: &Path,
         agent: &AgentDefinition,
         origin: &Message,
         (opener_thread_id, depth): (Option<String>, u32),
     ) -> Result<(), String> {
-        if !adapter::has_thread_adapter(agent.cli) {
-            let reason = format!("the {} CLI has no thread adapter yet", agent.cli.as_str());
-            self.post_system_message(
-                Some(ws_idx),
-                state_dir,
-                &origin.channel,
-                None,
-                format!("a thread de @{} não iniciou: {reason}", agent.name),
-            );
-            return Err(reason);
-        }
         let thread = NewThread {
             agent: agent.name.clone(),
             cli: agent.cli,
@@ -203,7 +189,7 @@ impl App {
             depth,
             // Worktree isolation is #24: every thread runs in the folder.
             isolation: Isolation::Shared,
-            session_id: Some(adapter::new_session_id()),
+            session_id: adapter::new_session_id(agent.cli),
         };
         let now = time::OffsetDateTime::now_utc();
         // A delegated mention never waits for an active thread: an accept
@@ -671,16 +657,10 @@ impl App {
             }
             None => return Err(not_resumed("the thread isolation is unknown")),
         }
-        if !adapter::has_thread_adapter(definition.cli) {
-            return Err(not_resumed(&format!(
-                "the {} CLI has no thread adapter yet",
-                definition.cli.as_str()
-            )));
-        }
         let session_id = record.session_id.clone().unwrap_or_default();
         let has_session = self
-            .claude_dir
-            .as_deref()
+            .cli_homes
+            .get(definition.cli)
             .is_some_and(|home| adapter::has_session(definition.cli, &session_id, home));
         if !has_session {
             return Err(not_resumed("the CLI session has no transcript"));
@@ -780,6 +760,7 @@ impl App {
         if self.running_threads.is_empty() {
             return;
         }
+        self.record_reported_sessions();
         for update in updates {
             let Some(thread) = self.running_threads.get_mut(&update.pane_id) else {
                 continue;
@@ -807,6 +788,38 @@ impl App {
                     if !self.pending_mention_at_idle(update.pane_id) {
                         self.end_thread(update.pane_id, ThreadState::Done, None);
                     }
+                }
+            }
+        }
+    }
+
+    /// Records the session that the herdr integration of the CLI reported
+    /// from the pane of a running thread without a session ID (codex, agy),
+    /// so the thread can resume it. Only those threads are read.
+    fn record_reported_sessions(&mut self) {
+        let terminals = &self.state.terminals;
+        for thread in self.running_threads.values_mut() {
+            let (None, Some(cli)) = (&thread.session_id, thread.cli) else {
+                continue;
+            };
+            let Some(session) = terminals
+                .get(&thread.terminal_id)
+                .and_then(|terminal| terminal.persisted_agent_session.as_ref())
+                .filter(|session| {
+                    session.agent == cli.as_str()
+                        && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                        && adapter::is_plain_session_id(&session.session_ref.value)
+                })
+            else {
+                continue;
+            };
+            let session_id = session.session_ref.value.clone();
+            match threads::registry(&thread.state_dir)
+                .record_session(&thread.thread_id, &session_id)
+            {
+                Ok(()) => thread.session_id = Some(session_id),
+                Err(err) => {
+                    tracing::warn!(thread = %thread.thread_id, %err, "cannot record the thread session");
                 }
             }
         }
@@ -964,8 +977,11 @@ impl App {
         let (Some(channel_name), Some(after)) = (&thread.channel, thread.turn_message_id) else {
             return;
         };
-        let transcript_reply = match (thread.cli, &thread.session_id, &self.claude_dir) {
-            (Some(cli), Some(session_id), Some(home)) => adapter::last_reply(cli, session_id, home),
+        let transcript_reply = match (thread.cli, &thread.session_id) {
+            (Some(cli), Some(session_id)) => self
+                .cli_homes
+                .get(cli)
+                .and_then(|home| adapter::last_reply(cli, session_id, home)),
             _ => None,
         };
         if let Some(reply) = transcript_reply
@@ -1314,18 +1330,19 @@ fn queued_turn_argv(state_dir: &Path, queued: &ThreadRecord) -> Result<Vec<Strin
         .iter()
         .find(|definition| definition.name == queued.agent)
         .ok_or_else(|| format!("@{} is no longer an agent of the workspace", queued.agent))?;
+    if let Some((file, text)) = adapter::agy_role_file(definition) {
+        let path = state_dir.parent().unwrap_or(state_dir).join(file);
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|err| format!("cannot write the agy agent {}: {err}", path.display()))?;
+    }
     let session_id = queued.session_id.clone().unwrap_or_default();
-    let argv = if queued.turn_message_id.is_some() {
+    Ok(if queued.turn_message_id.is_some() {
         let prompt = resume_prompt(&channel, &anchor, queued);
         adapter::resume_argv(definition, &prompt, &session_id)
     } else {
         adapter::launch_argv(definition, &mention_prompt(&channel, &anchor), &session_id)
-    };
-    argv.ok_or_else(|| {
-        format!(
-            "the {} CLI has no thread adapter yet",
-            definition.cli.as_str()
-        )
     })
 }
 
@@ -1434,7 +1451,11 @@ mod tests {
                 super::super::api::test_support::exiting_test_command().into();
             app.state.shell_mode = crate::config::ShellModeConfig::NonLogin;
             app.workspace_registry_path = Some(base.0.join("config").join("workspaces.toml"));
-            app.claude_dir = Some(base.0.join("claude"));
+            app.cli_homes = adapter::CliHomes {
+                claude: Some(base.0.join("claude")),
+                codex: Some(base.0.join("codex")),
+                agy: Some(base.0.join("agy")),
+            };
             // The thread command line becomes the arguments of a long sleep.
             app.test_thread_prefix = Some(
                 ["sh", "-c", "sleep 30", "fake-cli"]
@@ -1982,31 +2003,6 @@ contains = ["FAKE-WORKING"]
                 .map(String::as_str),
             Some("@ninguem não é um agente deste workspace")
         );
-    }
-
-    #[tokio::test]
-    async fn a_mention_of_an_agent_without_a_thread_adapter_posts_a_system_message() {
-        let mut fixture = Fixture::new("no-adapter");
-        let (_, state_dir, workspace_id) = fixture.channel_workspace();
-        std::fs::write(
-            state_dir.join("agents").join("coder.md"),
-            "+++\nname = \"coder\"\ncli = \"codex\"\n+++\n",
-        )
-        .unwrap();
-
-        let posted = fixture.request(
-            "channel.post",
-            json!({"workspace_id": workspace_id, "channel": "geral", "body": "@coder faça"}),
-        );
-
-        assert!(posted.get("error").is_none(), "{posted}");
-        assert_eq!(
-            Fixture::system_bodies(&state_dir),
-            ["a thread de @coder não iniciou: the codex CLI has no thread adapter yet"]
-        );
-        assert!(Fixture::records(&state_dir).is_empty());
-        assert!(fixture.app.running_threads.is_empty());
-        fixture.app.state.assert_invariants_for_test();
     }
 
     #[tokio::test]
@@ -2858,9 +2854,10 @@ contains = ["FAKE-WORKING"]
         }
     }
 
+    // #22: a codex thread resumes only a session with a rollout.
     #[tokio::test]
-    async fn a_reply_to_a_thread_of_a_cli_without_an_adapter_says_so() {
-        let mut fixture = Fixture::new("reply-no-adapter");
+    async fn a_reply_to_a_codex_thread_without_its_rollout_says_so() {
+        let mut fixture = Fixture::new("reply-codex-no-rollout");
         let (_, state_dir, workspace_id) = fixture.done_thread();
         Fixture::sql(&state_dir, "UPDATE threads SET cli = 'codex'");
         Fixture::agent_file(&state_dir, "name = \"chief\"\ncli = \"codex\"");
@@ -2870,7 +2867,7 @@ contains = ["FAKE-WORKING"]
         assert_refused(
             &fixture,
             &state_dir,
-            "a thread t1 de @chief não foi retomada: the codex CLI has no thread adapter yet",
+            "a thread t1 de @chief não foi retomada: the CLI session has no transcript",
         );
     }
 
