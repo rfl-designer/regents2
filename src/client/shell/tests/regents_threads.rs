@@ -304,3 +304,30 @@ fn the_resume_action_of_an_interrupted_thread_asks_the_server_to_resume_it() {
     );
     assert_eq!(endpoint_methods(&opened), [&Method::ThreadOpen(params)]);
 }
+
+// critério 26.2: a direct conversation has no channel and lists in the
+// "direct" group of the index.
+#[test]
+fn a_direct_conversation_lists_in_the_direct_group() {
+    let direct = ThreadInfo {
+        origin: crate::api::schema::ThreadOriginKind::Direct,
+        channel: None,
+        origin_message_id: None,
+        ..thread("t2", "chief", "", ThreadState::Active)
+    };
+    let mut state = state_with_threads(
+        vec![direct, thread("t1", "chief", "geral", ThreadState::Done)],
+        surface(),
+    );
+
+    let lines = sidebar_lines(&mut state);
+
+    let row = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line.trim() == text || line.contains(&format!("{text} ")))
+            .unwrap_or_else(|| panic!("no {text} row: {lines:#?}"))
+    };
+    assert_eq!(row("@chief t2"), row("direct") + 1, "{lines:#?}");
+    assert_eq!(row("@chief t1"), row("#geral") + 1, "{lines:#?}");
+}

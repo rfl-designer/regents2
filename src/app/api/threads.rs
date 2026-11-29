@@ -1,12 +1,12 @@
 //! Thread and agent definition commands (Regents): `thread.list`,
-//! `thread.get`, `thread.open`, `thread.resume`, `thread.accept`, `thread.fork` and
-//! the `agent.definition.*` commands.
+//! `thread.get`, `thread.open`, `thread.resume`, `thread.accept`, `thread.fork`,
+//! `thread.direct.open` and the `agent.definition.*` commands.
 
 use crate::api::schema::{
     AgentApproval, AgentCliKind, AgentDefinitionAddFromLibraryParams, AgentDefinitionCreateParams,
     AgentDefinitionInfo, AgentDefinitionListParams, AgentDefinitionRemoveParams, AgentIsolation,
-    ErrorBody, ResponseResult, ThreadDecisionParams, ThreadInfo, ThreadListParams,
-    ThreadOpenParams, ThreadOriginKind, ThreadState,
+    ErrorBody, ResponseResult, ThreadDecisionParams, ThreadDirectOpenParams, ThreadInfo,
+    ThreadListParams, ThreadOpenParams, ThreadOriginKind, ThreadState,
 };
 use crate::app::threads::ThreadPopupError;
 use crate::app::App;
@@ -305,6 +305,62 @@ impl App {
             })
             .and_then(|()| self.get_thread(params));
         match resumed {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// Interrupts the direct conversations and closes their panes, for a
+    /// live handoff (#26). `thread resume` opens each one again. The pane
+    /// that is the last one of its workspace stays as a shell: the handoff
+    /// does not close a workspace or ask for a confirmation.
+    pub(crate) fn close_direct_conversations_for_handoff(&mut self) {
+        for pane_id in self.interrupt_direct_conversations() {
+            let Some((ws_idx, pane)) = self.find_pane(pane_id) else {
+                continue;
+            };
+            if self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
+                let terminal_id = pane.attached_terminal_id.clone();
+                // The exit of the stopped CLI does not close the shell pane.
+                self.expected_thread_exits.insert(pane_id);
+                self.shutdown_terminal_runtime(terminal_id);
+                if !self.respawn_shell_for_launch_pane(pane_id, false) {
+                    tracing::warn!("cannot start a shell in the pane of a direct conversation");
+                }
+                continue;
+            }
+            let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                continue;
+            };
+            let target = crate::api::schema::PaneTarget {
+                pane_id: public_pane_id,
+            };
+            if let Err(response) = self.close_pane(String::new(), &target) {
+                tracing::warn!(%response, "cannot close the pane of a direct conversation");
+            }
+        }
+    }
+
+    /// `thread.direct.open`: a direct conversation with an agent (#26). The
+    /// result is the new thread as `thread.get` shows it.
+    pub(super) fn handle_thread_direct_open(
+        &mut self,
+        id: String,
+        params: ThreadDirectOpenParams,
+    ) -> String {
+        let opened = self
+            .folder_state_dir(params.workspace_id.clone())
+            .and_then(|(index, state_dir)| {
+                self.open_direct_conversation(index, &state_dir, params.name.trim())
+                    .map_err(|(code, message)| error_body(code, message))
+            })
+            .and_then(|thread_id| {
+                self.get_thread(ThreadOpenParams {
+                    workspace_id: params.workspace_id,
+                    thread_id,
+                })
+            });
+        match opened {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }

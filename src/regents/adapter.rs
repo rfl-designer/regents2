@@ -188,7 +188,8 @@ pub(crate) fn screen_reply(screen: &str) -> Option<String> {
 
 /// The command line of a new thread of `agent`. For claude, `session_id`
 /// names the CLI session, so the thread can resume it later
-/// (`claude --resume <id>`); codex and agy pick their own ID.
+/// (`claude --resume <id>`); codex and agy pick their own ID. An empty
+/// `prompt` starts the CLI without one, for a direct conversation (#26).
 pub(crate) fn launch_argv(agent: &AgentDefinition, prompt: &str, session_id: &str) -> Vec<String> {
     match agent.cli {
         AgentCli::Claude => claude_argv(agent, prompt, "--session-id", session_id),
@@ -234,7 +235,7 @@ fn codex_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Ve
         argv.push(model.clone());
     }
     argv.extend(resume.map(str::to_owned));
-    argv.push(prompt.to_owned());
+    argv.extend(prompt_arg(prompt));
     argv
 }
 
@@ -257,8 +258,10 @@ fn agy_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Vec<
         argv.push("--model".to_owned());
         argv.push(model.clone());
     }
-    argv.push("--prompt-interactive".to_owned());
-    argv.push(prompt.to_owned());
+    if !prompt.is_empty() {
+        argv.push("--prompt-interactive".to_owned());
+        argv.push(prompt.to_owned());
+    }
     argv
 }
 
@@ -320,8 +323,13 @@ fn claude_argv(
         argv.push("--model".to_owned());
         argv.push(model.clone());
     }
-    argv.push(prompt.to_owned());
+    argv.extend(prompt_arg(prompt));
     argv
+}
+
+/// The positional prompt argument; none for an empty prompt.
+fn prompt_arg(prompt: &str) -> Option<String> {
+    (!prompt.is_empty()).then(|| prompt.to_owned())
 }
 
 /// `flag`, the no-approval mode of the CLI, when the agent has
@@ -782,6 +790,31 @@ mod tests {
             ["agy", "--prompt-interactive", "p"]
         );
         assert_eq!(agy_role_file(&agent(AgentCli::Claude, None)), None);
+    }
+
+    // critério 26.1: a direct conversation starts each CLI with the role and
+    // the model of the agent and no prompt.
+    #[test]
+    fn an_empty_prompt_starts_each_cli_without_a_prompt() {
+        let claude = launch_argv(&agent(AgentCli::Claude, Some("opus")), "", "sid");
+        let codex = launch_argv(&agent(AgentCli::Codex, None), "", "sid");
+        let agy = launch_argv(&agent(AgentCli::Agy, None), "", "sid");
+
+        assert_eq!(
+            claude.last().map(String::as_str),
+            Some("opus"),
+            "{claude:?}"
+        );
+        assert!(
+            claude.contains(&"--append-system-prompt".to_owned()),
+            "{claude:?}"
+        );
+        assert_eq!(codex[..2], ["codex", "-c"], "{codex:?}");
+        assert!(
+            codex.last().unwrap().starts_with("developer_instructions="),
+            "{codex:?}"
+        );
+        assert_eq!(agy, ["agy", "--agent", "regents-chief"]);
     }
 
     // critério 23.1 e 23.2: auto adds the no-approval flag of each CLI to
