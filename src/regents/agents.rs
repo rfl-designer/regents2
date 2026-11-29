@@ -222,6 +222,8 @@ pub(crate) enum AgentError {
     Invalid(String),
     AlreadyExists(String),
     NotFound(String),
+    /// The agent library has no agent with the name.
+    NotInLibrary(String),
     /// The Chief of Staff cannot be removed.
     Reserved(String),
     /// The agent has a queued or active thread.
@@ -235,6 +237,7 @@ impl AgentError {
             Self::Invalid(_) => "invalid_agent",
             Self::AlreadyExists(_) => "agent_exists",
             Self::NotFound(_) => "agent_not_found",
+            Self::NotInLibrary(_) => "agent_not_in_library",
             Self::Reserved(_) => "agent_reserved",
             Self::Busy(_) => "agent_busy",
             Self::Storage(_) => "agent_storage_error",
@@ -248,6 +251,7 @@ impl std::fmt::Display for AgentError {
             Self::Invalid(message) | Self::Storage(message) => f.write_str(message),
             Self::AlreadyExists(name) => write!(f, "@{name} is already an agent of this workspace"),
             Self::NotFound(name) => write!(f, "@{name} is not an agent of this workspace"),
+            Self::NotInLibrary(name) => write!(f, "@{name} is not an agent of the agent library"),
             Self::Reserved(name) => {
                 write!(f, "@{name} is the Chief of Staff and cannot be removed")
             }
@@ -347,6 +351,48 @@ pub(crate) fn remove(state_dir: &Path, name: &str) -> Result<(), AgentError> {
         return Err(AgentError::Busy(agent.name));
     }
     std::fs::remove_file(path).map_err(|err| AgentError::Storage(err.to_string()))
+}
+
+/// The root of the agent library: its agents are in `<config dir>/agents/`,
+/// outside every workspace, in the same file format (ADR-0003).
+pub(crate) fn library_root() -> PathBuf {
+    crate::config::config_dir()
+}
+
+/// Writes a copy of the library agent `name` into the workspace, never a
+/// reference (ADR-0003): a later edit of the library does not change it.
+pub(crate) fn add_from_library(
+    library_root: &Path,
+    state_dir: &Path,
+    name: &str,
+) -> Result<AgentDefinition, AgentError> {
+    let Some(agent) = list(library_root)
+        .into_iter()
+        .find(|agent| agent.name == name)
+    else {
+        // `list` skips a file that does not parse: name that file in the error.
+        // The name is checked before it becomes a path, so `../x` reads nothing.
+        if is_agent_name(name) {
+            let path = library_root.join(AGENTS_DIR).join(format!("{name}.md"));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                parse(&text)
+                    .map_err(|err| AgentError::Invalid(format!("{}: {err}", path.display())))?;
+            }
+        }
+        return Err(AgentError::NotInLibrary(name.to_owned()));
+    };
+    // `create` refuses a name of the workspace and never copies `reserved`.
+    create(
+        state_dir,
+        NewAgent {
+            name: &agent.name,
+            cli: agent.cli.as_str(),
+            model: agent.model.as_deref(),
+            isolation: Some(agent.isolation.as_str()),
+            approval: (agent.approval == Approval::Auto).then_some("auto"),
+            role: &agent.role,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -509,6 +555,48 @@ mod tests {
             "agent_reserved"
         );
         assert_eq!(list(&state).len(), 1);
+    }
+
+    #[test]
+    fn add_from_library_copies_the_definition_without_the_reserved_flag() {
+        let library = TempFolder::new("agents-library");
+        let workspace = TempFolder::new("agents-library-workspace");
+        let dir = library.0.join(AGENTS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("boss.md"),
+            "+++\nname = \"boss\"\ncli = \"codex\"\nmodel = \"gpt-5\"\nisolation = \"worktree\"\napproval = \"auto\"\nreserved = true\n+++\nVocê decide.\n",
+        )
+        .unwrap();
+
+        let copied = add_from_library(&library.0, &workspace.0, "boss").unwrap();
+
+        let expected = AgentDefinition {
+            reserved: false,
+            ..list(&library.0).remove(0)
+        };
+        assert_eq!(copied, expected);
+        assert_eq!(list(&workspace.0), [expected]);
+        assert_eq!(
+            add_from_library(&library.0, &workspace.0, "ghost")
+                .unwrap_err()
+                .code(),
+            "agent_not_in_library"
+        );
+        // A library file that does not parse gives `invalid_agent` with its path.
+        std::fs::write(
+            dir.join("broken.md"),
+            "+++\nname = \"broken\"\ncli = \n+++\n",
+        )
+        .unwrap();
+        let broken = add_from_library(&library.0, &workspace.0, "broken").unwrap_err();
+        assert_eq!(broken.code(), "invalid_agent");
+        assert!(
+            broken
+                .to_string()
+                .contains(&dir.join("broken.md").display().to_string()),
+            "{broken}"
+        );
     }
 
     #[test]

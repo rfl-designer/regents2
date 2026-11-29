@@ -174,11 +174,24 @@ impl Sandbox {
 
     /// Runs a `regents` command with `cwd` as its working directory.
     pub fn cli_output_in(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
+        self.cli_output_with_env(cwd, args, &[])
+    }
+
+    /// Runs a `regents` command in `cwd` with extra environment variables.
+    pub fn cli_output_with_env(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        extra: &[(&str, &str)],
+    ) -> std::process::Output {
         let mut cmd = Command::new(REGENTS_BIN);
         for var in INHERITED_OVERRIDES {
             cmd.env_remove(var);
         }
-        cmd.envs(self.envs()).current_dir(cwd).args(args);
+        cmd.envs(self.envs())
+            .envs(extra.iter().copied())
+            .current_dir(cwd)
+            .args(args);
         cmd.output().unwrap()
     }
 

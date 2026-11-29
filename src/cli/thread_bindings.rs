@@ -1,4 +1,5 @@
-//! `regents thread` and `regents agent list/create/remove` (Regents, ADR-0004). `thread
+//! `regents thread` and `regents agent list/create/remove/add-from-library` and
+//! `regents agent library list` (Regents, ADR-0004). `thread
 //! output` is no API command: it shows the recorded output of an ended
 //! thread, and the popup of an ended thread runs it. In the
 //! regents binary, `agent list/create/remove` manage the agent definitions of the workspace;
@@ -9,9 +10,9 @@ use std::path::Path;
 use clap::Command;
 
 use crate::api::schema::threads::{
-    AgentDefinitionCreateProjection, AgentDefinitionListProjection,
-    AgentDefinitionRemoveProjection, ThreadDecisionProjection, ThreadListProjection,
-    ThreadOpenProjection,
+    AgentDefinitionAddFromLibraryProjection, AgentDefinitionCreateProjection,
+    AgentDefinitionListProjection, AgentDefinitionRemoveProjection, ThreadDecisionProjection,
+    ThreadListProjection, ThreadOpenProjection,
 };
 use crate::api::schema::{Method, Request};
 
@@ -157,7 +158,7 @@ pub(crate) fn agent_cli() -> Input<String> {
     .help("Agent CLI: claude, codex or agy")
 }
 
-const AGENT_LEAVES: [Leaf; 3] = [
+const AGENT_LEAVES: [Leaf; 4] = [
     Leaf {
         name: "list",
         about: "List the agents of the workspace",
@@ -187,7 +188,31 @@ const AGENT_LEAVES: [Leaf; 3] = [
                 .map(Method::AgentDefinitionRemove)
         },
     },
+    Leaf {
+        name: "add-from-library",
+        about:
+            "Copy an agent of the agent library into the workspace (you or the Chief of Staff only)",
+        id: "cli:agent:add-from-library",
+        arguments: AgentDefinitionAddFromLibraryProjection::arguments,
+        method: |matches| {
+            AgentDefinitionAddFromLibraryProjection::from_matches(matches)
+                .map(Method::AgentDefinitionAddFromLibrary)
+        },
+    },
 ];
+
+const LIBRARY_COMMAND: &str = "library";
+
+const LIBRARY_LEAVES: [Leaf; 1] = [Leaf {
+    name: "list",
+    about: "List the agents of the agent library",
+    id: "cli:agent:library:list",
+    arguments: super::workspace_bindings::WorkspaceListProjection::arguments,
+    method: |matches| {
+        super::workspace_bindings::WorkspaceListProjection::from_matches(matches)
+            .map(Method::AgentDefinitionLibraryList)
+    },
+}];
 
 pub(crate) fn command() -> Command {
     Command::new("thread")
@@ -205,7 +230,7 @@ fn agent_command() -> Command {
 pub(crate) fn is_regents_agent_command(args: &[String]) -> bool {
     matches!(
         args.first().map(String::as_str),
-        Some("list" | "create" | "remove")
+        Some("list" | "create" | "remove" | "add-from-library" | LIBRARY_COMMAND)
     )
 }
 
@@ -224,6 +249,12 @@ pub(crate) fn thread_request(args: &[String]) -> Result<Request, ParseError> {
 }
 
 pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
+    if args.first().map(String::as_str) == Some(LIBRARY_COMMAND) {
+        // The group name is the whole command path, for the usage and errors.
+        let library = Command::new(format!("agent {LIBRARY_COMMAND}"))
+            .subcommands(LIBRARY_LEAVES.iter().map(Leaf::command));
+        return projection::group_request(library, &LIBRARY_LEAVES, &args[1..]);
+    }
     let cwd = std::env::current_dir().map_err(ParseError::Io)?;
     let mut request = with_folder_workspace(
         projection::group_request(agent_command(), &AGENT_LEAVES, args)?,
@@ -232,6 +263,9 @@ pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
     let (thread_id, thread_token) = match &mut request.method {
         Method::AgentDefinitionCreate(params) => (&mut params.thread_id, &mut params.thread_token),
         Method::AgentDefinitionRemove(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::AgentDefinitionAddFromLibrary(params) => {
+            (&mut params.thread_id, &mut params.thread_token)
+        }
         _ => return Ok(request),
     };
     *thread_id = super::channel_bindings::env_value(crate::regents::THREAD_ID_ENV_VAR);
@@ -251,6 +285,7 @@ fn with_folder_workspace(mut request: Request, cwd: &Path) -> Result<Request, Pa
         Method::AgentDefinitionList(params) => &mut params.workspace_id,
         Method::AgentDefinitionCreate(params) => &mut params.workspace_id,
         Method::AgentDefinitionRemove(params) => &mut params.workspace_id,
+        Method::AgentDefinitionAddFromLibrary(params) => &mut params.workspace_id,
         _ => return Ok(request),
     };
     if workspace_id.is_none() {

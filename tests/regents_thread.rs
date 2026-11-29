@@ -1044,3 +1044,148 @@ fn the_user_docs_say_that_the_chief_of_staff_check_is_no_security_boundary() {
         "concepts.mdx must document the limit of the Chief of Staff check"
     );
 }
+
+// Ticket #25: the agent library.
+
+/// Writes `<config dir>/agents/<name>.md`, a library agent.
+fn add_library_agent(sandbox: &Sandbox, name: &str, role: &str) -> PathBuf {
+    let dir = sandbox.registry_file().with_file_name("agents");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.md"));
+    fs::write(
+        &path,
+        format!("+++\nname = \"{name}\"\ncli = \"codex\"\nmodel = \"gpt-5\"\n+++\n{role}\n"),
+    )
+    .unwrap();
+    path
+}
+
+fn workspace_agent(sandbox: &Sandbox, name: &str) -> Option<Value> {
+    let listed = sandbox.cli(&["agent", "list"]);
+    assert_eq!(listed["type"], "agent_definition_list", "{listed}");
+    listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == name)
+        .cloned()
+}
+
+// critério 25.1
+#[test]
+fn agent_library_list_shows_the_agents_of_the_library() {
+    let sandbox = Sandbox::new();
+    add_library_agent(&sandbox, "reviewer", "Você revisa código.");
+    add_library_agent(&sandbox, "writer", "Você escreve docs.");
+    let _server = sandbox.start_server();
+
+    let listed = sandbox.cli(&["agent", "library", "list"]);
+
+    assert_eq!(listed["type"], "agent_definition_library_list", "{listed}");
+    let names: Vec<_> = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["reviewer", "writer"], "{listed}");
+    assert_eq!(listed["agents"][0]["cli"], "codex");
+}
+
+// critério 25.2
+#[test]
+fn add_from_library_copies_the_definition_into_the_workspace() {
+    let sandbox = Sandbox::new();
+    add_library_agent(&sandbox, "reviewer", "Você revisa código.");
+    let _server = sandbox.start_server();
+    let folder = add_workspace(&sandbox, "projeto");
+
+    let added = sandbox.cli(&["agent", "add-from-library", "reviewer"]);
+
+    assert_eq!(added["type"], "agent_definition_created", "{added}");
+    let reviewer = workspace_agent(&sandbox, "reviewer").expect("reviewer in the workspace");
+    assert_eq!(
+        (&reviewer["cli"], &reviewer["model"]),
+        (&"codex".into(), &"gpt-5".into())
+    );
+    let copy = fs::read_to_string(folder.join(".regents/agents/reviewer.md")).unwrap();
+    assert!(copy.contains("Você revisa código."), "{copy}");
+}
+
+// critério 25.3
+#[test]
+fn an_edit_of_the_library_does_not_change_the_copy_in_the_workspace() {
+    let sandbox = Sandbox::new();
+    let library_file = add_library_agent(&sandbox, "reviewer", "Você revisa código.");
+    let _server = sandbox.start_server();
+    let folder = add_workspace(&sandbox, "projeto");
+    sandbox.cli(&["agent", "add-from-library", "reviewer"]);
+    let copy = folder.join(".regents/agents/reviewer.md");
+    let before = fs::read_to_string(&copy).unwrap();
+
+    fs::write(
+        &library_file,
+        "+++\nname = \"reviewer\"\ncli = \"claude\"\n+++\nPapel novo.\n",
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&copy).unwrap(), before);
+    let reviewer = workspace_agent(&sandbox, "reviewer").unwrap();
+    assert_eq!(
+        (&reviewer["cli"], &reviewer["model"]),
+        (&"codex".into(), &"gpt-5".into())
+    );
+    let library = sandbox.cli(&["agent", "library", "list"]);
+    assert_eq!(library["agents"][0]["cli"], "claude", "{library}");
+}
+
+// critério 25.4
+#[test]
+fn add_from_library_refuses_a_name_that_the_workspace_has() {
+    let sandbox = Sandbox::new();
+    add_library_agent(&sandbox, "reviewer", "Você revisa código.");
+    add_library_agent(&sandbox, "chief", "Outro chefe.");
+    let _server = sandbox.start_server();
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "reviewer");
+
+    for name in ["reviewer", "chief"] {
+        let refused = sandbox.cli_error(&["agent", "add-from-library", name]);
+        assert_eq!(refused["code"], "agent_exists", "{name}: {refused}");
+    }
+    assert_eq!(
+        workspace_agent(&sandbox, "reviewer").unwrap()["cli"],
+        "claude"
+    );
+    assert_eq!(
+        workspace_agent(&sandbox, "chief").unwrap()["reserved"],
+        true
+    );
+}
+
+// Spec #1: `add-from-library` is a structure command (guard of #21). The CLI
+// sends the thread credential, and the server refuses a credential that is not valid.
+#[test]
+fn add_from_library_with_an_invalid_thread_credential_copies_nothing() {
+    let sandbox = Sandbox::new();
+    add_library_agent(&sandbox, "reviewer", "Você revisa código.");
+    let _server = sandbox.start_server();
+    let folder = add_workspace(&sandbox, "projeto");
+
+    let output = sandbox.cli_output_with_env(
+        &folder,
+        &["agent", "add-from-library", "reviewer"],
+        &[
+            ("REGENTS_THREAD_ID", "t1"),
+            ("REGENTS_THREAD_TOKEN", "errado"),
+        ],
+    );
+
+    assert!(!output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        response["error"]["code"], "invalid_thread_credential",
+        "{response}"
+    );
+    assert!(!folder.join(".regents/agents/reviewer.md").exists());
+}
