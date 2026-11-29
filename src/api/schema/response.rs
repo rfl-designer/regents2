@@ -346,6 +346,15 @@ pub enum ResponseResult {
         workspace_id: String,
         channel: String,
     },
+    /// A source is in the wiki: `path` is relative to `.regents/wiki/`,
+    /// for example `raw/notas.pdf`. `url` is present for a pending URL
+    /// source.
+    WikiSourceAdded {
+        workspace_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// The channel `from` is now `channel`, with the same history.
     ChannelRenamed {
         workspace_id: String,

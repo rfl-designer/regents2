@@ -18,6 +18,7 @@ pub(crate) mod pending;
 pub(crate) mod registry;
 pub(crate) mod store;
 pub(crate) mod threads;
+pub(crate) mod wiki;
 
 use std::ffi::OsStr;
 use std::path::Path;

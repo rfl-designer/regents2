@@ -92,7 +92,11 @@ impl RunningThread {
 
 /// The first prompt of a thread opened by `message`: the mention and the
 /// `adapter::RECENT_MESSAGES` most recent messages of the channel.
-pub(crate) fn mention_prompt(channel: &Channel, message: &Message) -> String {
+pub(crate) fn mention_prompt(
+    channel: &Channel,
+    message: &Message,
+    worktree_wiki: Option<&Path>,
+) -> String {
     let recent = match channel.read(ReadRange {
         before: Some(message.id.saturating_add(1)),
         limit: Some(adapter::RECENT_MESSAGES),
@@ -103,7 +107,7 @@ pub(crate) fn mention_prompt(channel: &Channel, message: &Message) -> String {
             vec![message.clone()]
         }
     };
-    adapter::initial_prompt(message, &recent)
+    adapter::initial_prompt(message, &recent, worktree_wiki)
 }
 
 impl App {
@@ -1667,7 +1671,12 @@ fn still_running(agent: &str, thread_id: &str) -> String {
 /// The prompt of the resume of `thread` by `reply`: the messages after the
 /// message that started the previous turn, without the posts of the thread,
 /// at most `adapter::RECENT_MESSAGES`.
-fn resume_prompt(channel: &Channel, reply: &Message, thread: &threads::ThreadRecord) -> String {
+fn resume_prompt(
+    channel: &Channel,
+    reply: &Message,
+    thread: &threads::ThreadRecord,
+    worktree_wiki: Option<&Path>,
+) -> String {
     let previous = thread.turn_message_id.unwrap_or(0);
     let new: Vec<Message> = match channel.read(ReadRange {
         before: Some(reply.id.saturating_add(1)),
@@ -1685,7 +1694,7 @@ fn resume_prompt(channel: &Channel, reply: &Message, thread: &threads::ThreadRec
             vec![reply.clone()]
         }
     };
-    adapter::resume_prompt(reply, &new)
+    adapter::resume_prompt(reply, &new, worktree_wiki)
 }
 
 /// The opener and the depth of a thread that a mention in a post of
@@ -1809,11 +1818,15 @@ fn queued_turn_argv(
         .ok_or_else(|| format!("@{} is no longer an agent of the workspace", queued.agent))?;
     write_agy_role(definition, cwd)?;
     let session_id = queued.session_id.clone().unwrap_or_default();
+    // Outside the folder (a git worktree), the relative wiki path is wrong.
+    let wiki_index = state_dir.join("wiki").join("index.md");
+    let worktree_wiki = (Some(cwd) != state_dir.parent()).then_some(wiki_index.as_path());
     Ok(if queued.turn_message_id.is_some() {
-        let prompt = resume_prompt(&channel, &anchor, queued);
+        let prompt = resume_prompt(&channel, &anchor, queued, worktree_wiki);
         adapter::resume_argv(definition, &prompt, &session_id)
     } else {
-        adapter::launch_argv(definition, &mention_prompt(&channel, &anchor), &session_id)
+        let prompt = mention_prompt(&channel, &anchor, worktree_wiki);
+        adapter::launch_argv(definition, &prompt, &session_id)
     })
 }
 
@@ -4812,7 +4825,7 @@ contains = ["FAKE-WORKING"]
         let mention = post("@chief olá".into());
         post("depois da menção".into());
 
-        let prompt = mention_prompt(&channel, &mention);
+        let prompt = mention_prompt(&channel, &mention, None);
 
         assert_eq!(adapter::RECENT_MESSAGES, 20);
         // The mention is the newest of the 20 messages, so 19 come before it.

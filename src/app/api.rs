@@ -1345,6 +1345,9 @@ impl App {
             Method::ChannelSetDefault(params) => {
                 return self.handle_channel_set_default(request.id, params);
             }
+            Method::WikiAdd(params) => {
+                return self.handle_wiki_add(request.id, params);
+            }
             _ => {
                 return responses::encode_error(
                     request.id,

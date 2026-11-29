@@ -253,6 +253,32 @@ fn the_worktree_stays_after_done_and_thread_get_shows_its_path() {
     );
 }
 
+// nota da #24 na #28: a thread de worktree recebe o caminho absoluto da wiki
+#[test]
+fn a_worktree_thread_prompt_points_at_the_absolute_wiki_of_the_workspace_folder() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, true);
+    add_agent(&folder, "dev", "worktree");
+    sandbox.cli(&["channel", "post", "geral", "@dev", "um"]);
+    fake.wait_for_cwds("t1", 1);
+
+    let args = fake.args("t1");
+
+    let index = folder.join(".regents/wiki/index.md");
+    let last = args
+        .iter()
+        .rposition(|line| line == "A wiki do workspace começa em .regents/wiki/index.md.")
+        .unwrap_or_else(|| panic!("no wiki anchor in {args:?}"));
+    assert!(
+        args[last - 1].contains(index.to_str().unwrap()),
+        "{:?}",
+        &args[last - 1]
+    );
+    fake.finish_turn("t1");
+}
+
 // critério 24.3
 #[test]
 fn a_threaded_reply_resumes_the_thread_in_the_same_worktree() {

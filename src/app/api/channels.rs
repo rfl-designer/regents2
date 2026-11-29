@@ -1,5 +1,6 @@
 //! Channel commands (Regents): `channel.create`, `channel.rename`,
-//! `channel.post`, `channel.read` and `channel.open`. The store lives in
+//! `channel.post`, `channel.read` and `channel.open`, and `wiki.add` (#28),
+//! a structure command like `channel.create`. The store lives in
 //! `crate::regents::channel`; this module resolves the workspace folder, maps
 //! the store to the API, emits `channel.message_posted` and `channel.renamed`,
 //! keeps the unread channels and opens chat panes
@@ -9,13 +10,14 @@ use crate::api::schema::{
     ChannelAuthorInfo, ChannelAuthorKind, ChannelCreateParams, ChannelMessageInfo,
     ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams,
     ChannelSetDefaultParams, ErrorBody, EventData, EventEnvelope, EventKind, ResponseResult,
+    WikiAddParams,
 };
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::regents::channel::{
     self, Author, AuthorKind, ChannelError, ChannelView, Message, NewMessage, ReadRange,
 };
-use crate::regents::{agents, mention};
+use crate::regents::{agents, mention, wiki};
 
 use super::responses::{encode_error_body, encode_success};
 use super::workspace_folders::FolderWorkspaceError;
@@ -76,6 +78,46 @@ impl App {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }
+    }
+
+    pub(super) fn handle_wiki_add(&mut self, id: String, params: WikiAddParams) -> String {
+        match self.add_wiki_source(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// Adds a source to the wiki (#28): a file is copied into `raw/`, a URL
+    /// becomes a pending source there. The ingestion is a later request to
+    /// the Chief of Staff.
+    fn add_wiki_source(&mut self, params: WikiAddParams) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "add a source to the wiki",
+        )?;
+        let wiki_dir = state_dir.join("wiki");
+        let url = wiki::is_url(params.source.trim()).then(|| params.source.trim().to_owned());
+        let added = match &url {
+            Some(url) => wiki::add_url(&wiki_dir, url),
+            None => wiki::add_file(&wiki_dir, std::path::Path::new(&params.source)),
+        };
+        let path = added.map_err(|err| {
+            let code = match err.kind() {
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound => {
+                    "invalid_wiki_source"
+                }
+                _ => "wiki_source_not_added",
+            };
+            error_body(code, format!("the source was not added to the wiki: {err}"))
+        })?;
+        Ok(ResponseResult::WikiSourceAdded {
+            workspace_id: self.public_workspace_id(index),
+            path: path.to_string_lossy().into_owned(),
+            url,
+        })
     }
 
     /// Sets or removes the default agent of a channel.

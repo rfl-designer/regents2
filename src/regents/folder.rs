@@ -204,13 +204,48 @@ const WIKI_LOG: &str =
 
 const WIKI_SCHEMA: &str = r#"# Convenções da wiki
 
-Esta wiki segue o padrão LLM Wiki.
+Esta wiki segue o padrão LLM Wiki. Só o Chief of Staff escreve na wiki. Os
+outros agentes só leem, a partir do `index.md`.
 
-- `raw/` guarda as fontes originais. Uma fonte é imutável.
-- Cada página é um arquivo Markdown nesta pasta, com links relativos para outras páginas.
-- `index.md` lista todas as páginas, com uma linha de resumo para cada uma.
-- `log.md` registra cada ingestão e cada mudança, com data.
-- Só o Chief of Staff escreve na wiki. Os outros agentes só leem, a partir do `index.md`.
+## Fontes (`raw/`)
+
+- `regents wiki add <arquivo>` copia o arquivo para `raw/`. Uma fonte é
+  imutável: não a edite, não a renomeie e não a apague. Um nome que já existe
+  recebe um número: `notas.pdf`, `notas-2.pdf`.
+- `regents wiki add <url>` registra uma fonte pendente: um arquivo
+  `raw/<nome>.url` com a URL na única linha.
+- Uma fonte está pendente até o `log.md` citar o nome do arquivo dela numa
+  ingestão.
+
+## Ingestão
+
+A ingestão acontece só por pedido explícito, por exemplo `@chief ingere <fonte>`.
+
+1. Leia a fonte em `raw/`. Para uma fonte `.url`, baixe o conteúdo da URL com as
+   ferramentas web da sua CLI. Não grave o conteúdo baixado em `raw/`.
+2. Crie ou atualize as páginas com o que a fonte ensina.
+3. Atualize o `index.md`.
+4. Acrescente a entrada da ingestão ao `log.md`.
+
+## Páginas
+
+- Cada página é um arquivo Markdown nesta pasta (`<assunto>.md`, em
+  minúsculas, com hífens), com um título `# ` na primeira linha.
+- Uma página liga as outras com links relativos, por exemplo `[Deploy](deploy.md)`.
+- Uma página cita as fontes dela com links para `raw/`.
+
+## Índice (`index.md`)
+
+- `index.md` lista todas as páginas, uma por linha:
+  `- [Título](arquivo.md): resumo de uma linha`.
+- Uma página nova entra no índice na mesma ingestão.
+
+## Log (`log.md`)
+
+- `log.md` registra cada ingestão e cada mudança, da mais antiga para a mais
+  nova. Acrescente sempre no fim; não mude entradas antigas.
+- Uma entrada: `## AAAA-MM-DD ingestão raw/<fonte>`, ou
+  `## AAAA-MM-DD mudança`, e depois uma linha por página criada ou atualizada.
 "#;
 
 #[cfg(test)]
@@ -284,6 +319,32 @@ mod tests {
         );
         assert_eq!(opened.manifest.max_active_threads, 3);
         assert_eq!(read_manifest(&root).unwrap(), opened.manifest);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // critério 28.4
+    #[test]
+    fn the_initial_schema_describes_the_pages_the_index_the_log_and_the_sources() {
+        let root = temp_folder("schema");
+        open_or_init(&root).unwrap();
+
+        let schema = std::fs::read_to_string(root.join(".regents/wiki/SCHEMA.md")).unwrap();
+
+        for section in [
+            "## Fontes (`raw/`)",
+            "## Ingestão",
+            "## Páginas",
+            "## Índice (`index.md`)",
+            "## Log (`log.md`)",
+        ] {
+            assert!(schema.contains(section), "no {section} in {schema}");
+        }
+        // The pending URL record that the lint (#29) reads.
+        assert!(schema.contains("`raw/<nome>.url`"), "{schema}");
+        assert!(
+            schema.contains("## AAAA-MM-DD ingestão raw/<fonte>"),
+            "{schema}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

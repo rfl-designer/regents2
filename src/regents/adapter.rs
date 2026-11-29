@@ -363,7 +363,13 @@ fn random_session_id() -> String {
 /// The first prompt of a thread opened by `mention`: the mention, the most
 /// recent messages of the channel (oldest first) and how to read more and
 /// answer. The wiki is never copied into the prompt, only pointed at.
-pub(crate) fn initial_prompt(mention: &Message, recent: &[Message]) -> String {
+/// `worktree_wiki` is the absolute `index.md` of the workspace for a thread
+/// that runs in a git worktree, where `.regents/` is missing or old (#24).
+pub(crate) fn initial_prompt(
+    mention: &Message,
+    recent: &[Message],
+    worktree_wiki: Option<&Path>,
+) -> String {
     let channel = &mention.channel;
     // No mention: the message came to the default agent of the channel.
     let (opening, label) = if mention.mentions.is_empty() {
@@ -395,16 +401,32 @@ pub(crate) fn initial_prompt(mention: &Message, recent: &[Message]) -> String {
     prompt.push_str(&format!(
         "\nPara ler mensagens mais antigas: regents channel read {channel} --before <id> --limit <n>\n\
          Para responder no canal: regents channel post {channel} \"<resposta>\"\n\
-         {PROMPT_LAST_LINE}\n"
+         {}{PROMPT_LAST_LINE}\n",
+        worktree_wiki_line(worktree_wiki)
     ));
     prompt
+}
+
+/// The line before `PROMPT_LAST_LINE`, which stays fixed and short: it is
+/// the anchor of the reply capture.
+fn worktree_wiki_line(worktree_wiki: Option<&Path>) -> String {
+    worktree_wiki.map_or_else(String::new, |index| {
+        format!(
+            "Você trabalha num git worktree: leia a wiki em {}, não na cópia do worktree.\n",
+            index.display()
+        )
+    })
 }
 
 /// The prompt of a resumed thread: the threaded reply, or the system
 /// message of a `thread resume` (#19), and the channel messages posted
 /// since the previous turn started (`new`, oldest first). The session
 /// already has the older context.
-pub(crate) fn resume_prompt(reply: &Message, new: &[Message]) -> String {
+pub(crate) fn resume_prompt(
+    reply: &Message,
+    new: &[Message],
+    worktree_wiki: Option<&Path>,
+) -> String {
     let channel = &reply.channel;
     let opening = if reply.author.kind == AuthorKind::System {
         format!(
@@ -432,7 +454,8 @@ pub(crate) fn resume_prompt(reply: &Message, new: &[Message]) -> String {
     }
     prompt.push_str(&format!(
         "\nPara responder no canal: regents channel post {channel} \"<resposta>\"\n\
-         {PROMPT_LAST_LINE}\n"
+         {}{PROMPT_LAST_LINE}\n",
+        worktree_wiki_line(worktree_wiki)
     ));
     prompt
 }
@@ -702,7 +725,7 @@ mod tests {
         let reply = message(7, "e o resto?");
         let new = [message(6, "nova"), reply.clone()];
 
-        let prompt = resume_prompt(&reply, &new);
+        let prompt = resume_prompt(&reply, &new, None);
 
         assert!(
             prompt.contains("(rafael, humano):\ne o resto?\n"),
@@ -874,7 +897,7 @@ mod tests {
         let mention = message(3, "@chief olá");
         let recent = [message(1, "contexto"), message(2, "mais"), mention.clone()];
 
-        let prompt = initial_prompt(&mention, &recent);
+        let prompt = initial_prompt(&mention, &recent, None);
 
         assert!(prompt.contains("#geral"), "{prompt}");
         assert!(
@@ -891,5 +914,25 @@ mod tests {
         );
         assert!(prompt.contains("regents channel post geral"), "{prompt}");
         assert!(prompt.contains(".regents/wiki/index.md"), "{prompt}");
+    }
+
+    // nota da #24 na #28: o caminho absoluto da wiki antes da âncora fixa
+    #[test]
+    fn a_worktree_prompt_points_at_the_absolute_wiki_in_the_line_before_the_last() {
+        let mention = message(3, "@dev olá");
+        let index = Path::new("/projeto/.regents/wiki/index.md");
+
+        for prompt in [
+            initial_prompt(&mention, &[], Some(index)),
+            resume_prompt(&mention, &[], Some(index)),
+        ] {
+            let lines: Vec<&str> = prompt.trim_end().lines().collect();
+            assert_eq!(lines.last(), Some(&PROMPT_LAST_LINE), "{prompt}");
+            assert!(
+                lines[lines.len() - 2].contains("/projeto/.regents/wiki/index.md"),
+                "{prompt}"
+            );
+        }
+        assert!(!initial_prompt(&mention, &[], None).contains("worktree"));
     }
 }
