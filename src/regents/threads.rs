@@ -274,9 +274,8 @@ pub(crate) fn registry(state_dir: &Path) -> ThreadRegistry {
 }
 
 impl ThreadRegistry {
-    /// Records a new active thread outside the queue: tests only, the
-    /// server admits a channel thread with `admit_mention`.
-    #[cfg(test)]
+    /// Records a new active thread outside the queue: a direct conversation
+    /// (#26). The server admits a channel thread with `admit_mention`.
     pub(crate) fn create(
         &self,
         thread: NewThread,
@@ -628,11 +627,6 @@ impl ThreadRegistry {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(failed)
-    }
-
-    /// The threads that take a slot, oldest first.
-    pub(crate) fn slot_threads(&self) -> Result<Vec<ThreadRecord>, ThreadError> {
-        self.query(&format!("WHERE {SLOT_FILTER} ORDER BY id"), -1)
     }
 
     /// Compare-and-set of an interruption: the thread `id` becomes

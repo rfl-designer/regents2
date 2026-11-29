@@ -60,6 +60,10 @@ The server identifies a thread by the credential in its environment (`REGENTS_TH
 
 The agent library is a global collection of agents in the Regents configuration directory (`~/.config/regents/agents/`), outside every workspace. Its files have the same format as the agent files in `.regents/agents/`. `regents agent library list` lists them. `regents agent add-from-library <name>` copies an agent into the workspace. The workspace keeps a copy and never a reference: a later edit of the library does not change it. A name that the workspace already has is refused.
 
+## Direct conversation
+
+`regents agent open <name>` opens a direct conversation with an agent: its CLI runs with the whole agent definition (role, model, approval and isolation) in a new pane of the layout, and you talk to the CLI directly. The conversation is a thread in the `direct` group of the thread index. It takes no slot of `max_active_threads`, never waits in the thread queue, and writes nothing to a channel. When you close its pane or quit the CLI, the thread ends `done` and keeps its CLI session. A server restart or a live handoff stops the CLI: the thread becomes `interrupted`, its pane does not come back with the CLI, and `regents thread resume <id>` resumes the CLI session with the whole agent definition in a new pane of the layout.
+
 ## Session
 
 A session is a persistent Herdr server namespace. The default `herdr` command attaches to the default session.

@@ -1,4 +1,4 @@
-//! `regents thread` and `regents agent list/create/remove/add-from-library` and
+//! `regents thread` and `regents agent list/create/remove/add-from-library/open` and
 //! `regents agent library list` (Regents, ADR-0004). `thread
 //! output` is no API command: it shows the recorded output of an ended
 //! thread, and the popup of an ended thread runs it. In the
@@ -12,7 +12,7 @@ use clap::Command;
 use crate::api::schema::threads::{
     AgentDefinitionAddFromLibraryProjection, AgentDefinitionCreateProjection,
     AgentDefinitionListProjection, AgentDefinitionRemoveProjection, ThreadDecisionProjection,
-    ThreadListProjection, ThreadOpenProjection,
+    ThreadDirectOpenProjection, ThreadListProjection, ThreadOpenProjection,
 };
 use crate::api::schema::{Method, Request};
 
@@ -158,7 +158,7 @@ pub(crate) fn agent_cli() -> Input<String> {
     .help("Agent CLI: claude, codex or agy")
 }
 
-const AGENT_LEAVES: [Leaf; 4] = [
+const AGENT_LEAVES: [Leaf; 5] = [
     Leaf {
         name: "list",
         about: "List the agents of the workspace",
@@ -199,6 +199,15 @@ const AGENT_LEAVES: [Leaf; 4] = [
                 .map(Method::AgentDefinitionAddFromLibrary)
         },
     },
+    Leaf {
+        name: "open",
+        about: "Open a direct conversation with an agent in a visible pane",
+        id: "cli:agent:open",
+        arguments: ThreadDirectOpenProjection::arguments,
+        method: |matches| {
+            ThreadDirectOpenProjection::from_matches(matches).map(Method::ThreadDirectOpen)
+        },
+    },
 ];
 
 const LIBRARY_COMMAND: &str = "library";
@@ -230,7 +239,7 @@ fn agent_command() -> Command {
 pub(crate) fn is_regents_agent_command(args: &[String]) -> bool {
     matches!(
         args.first().map(String::as_str),
-        Some("list" | "create" | "remove" | "add-from-library" | LIBRARY_COMMAND)
+        Some("list" | "create" | "remove" | "add-from-library" | "open" | LIBRARY_COMMAND)
     )
 }
 
@@ -286,6 +295,7 @@ fn with_folder_workspace(mut request: Request, cwd: &Path) -> Result<Request, Pa
         Method::AgentDefinitionCreate(params) => &mut params.workspace_id,
         Method::AgentDefinitionRemove(params) => &mut params.workspace_id,
         Method::AgentDefinitionAddFromLibrary(params) => &mut params.workspace_id,
+        Method::ThreadDirectOpen(params) => &mut params.workspace_id,
         _ => return Ok(request),
     };
     if workspace_id.is_none() {

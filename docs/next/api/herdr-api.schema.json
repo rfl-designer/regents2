@@ -5029,6 +5029,25 @@
           },
           "type": "object"
         },
+        "ThreadDirectOpenParams": {
+          "description": "`thread.direct.open`: a direct conversation with the agent `name`\n(#26), a thread whose CLI runs in a visible pane of the layout. The\nresult is the thread as `thread.get` shows it.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "ThreadListParams": {
           "properties": {
             "workspace_id": {
@@ -7278,6 +7297,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/ThreadDecisionParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "thread.direct.open",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadDirectOpenParams"
             }
           },
           "required": [

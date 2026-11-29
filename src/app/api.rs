@@ -1321,6 +1321,9 @@ impl App {
             Method::AgentDefinitionRemove(params) => {
                 return self.handle_agent_definition_remove(request.id, params);
             }
+            Method::ThreadDirectOpen(params) => {
+                return self.handle_thread_direct_open(request.id, params);
+            }
             Method::AgentDefinitionLibraryList(_) => {
                 return Self::handle_agent_definition_library_list(request.id);
             }

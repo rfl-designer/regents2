@@ -162,6 +162,7 @@ operations::define_operations! {
     ThreadResume(ThreadOpenParams) => "thread.resume", false, true;
     ThreadAccept(ThreadDecisionParams) => "thread.accept", false, false;
     ThreadFork(ThreadDecisionParams) => "thread.fork", false, false;
+    ThreadDirectOpen(ThreadDirectOpenParams) => "thread.direct.open", true, false;
     AgentDefinitionList(AgentDefinitionListParams) => "agent.definition.list", false, false;
     ChannelOpen(ChannelOpenParams) => "channel.open", true, true;
     ChannelCreate(ChannelCreateParams) => "channel.create", false, false;

@@ -45,6 +45,10 @@ impl HeadlessServer {
             }
         };
 
+        // A direct conversation (#26) does not move either: its pane closes
+        // here and its thread stays interrupted, also when the handoff
+        // rolls back.
+        self.app.close_direct_conversations_for_handoff();
         // Only tab panes move to the new server. Background panes (Regents
         // threads) do not: after the commit their runtimes drop with the
         // other unlisted runtimes, which stops their CLI processes, and their

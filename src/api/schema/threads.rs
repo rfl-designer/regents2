@@ -1,6 +1,6 @@
 //! Regents threads and agent definitions: `thread.list`, `thread.get`, `thread.open`,
 //! `thread.resume`,
-//! `thread.accept`, `thread.fork` and
+//! `thread.accept`, `thread.fork`, `thread.direct.open` and
 //! `agent.definition.list`, `agent.definition.create`,
 //! `agent.definition.remove`, `agent.definition.library.list` and
 //! `agent.definition.add_from_library` (ADR-0004). `agent.*` without `definition` is
@@ -52,6 +52,22 @@ cli_params! {
         /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub thread_token: Option<String> => Field::new(Option::<String>::None),
+    }
+}
+
+cli_params! {
+    /// `thread.direct.open`: a direct conversation with the agent `name`
+    /// (#26), a thread whose CLI runs in a visible pane of the layout. The
+    /// result is the thread as `thread.get` shows it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct ThreadDirectOpenParams => ThreadDirectOpenProjection {
+        /// Workspace of the agent: its public ID or the stable ID from
+        /// `workspace.toml`. Absent means the active workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_id: Option<String> => Field::new(None)
+            .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
+        pub name: String => Field::new(String::new())
+            .input(crate::cli::thread_bindings::agent_name()),
     }
 }
 
