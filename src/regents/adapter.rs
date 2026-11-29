@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::agents::{AgentCli, AgentDefinition};
+use super::agents::{AgentCli, AgentDefinition, Approval};
 use super::channel::{AuthorKind, Message};
 
 /// How many recent channel messages the initial prompt carries.
@@ -210,12 +210,18 @@ pub(crate) fn resume_argv(agent: &AgentDefinition, prompt: &str, session_id: &st
 /// codex takes the role as `developer_instructions` (a `-c` override of
 /// its config, parsed as TOML), the model through `-m` and the prompt as
 /// the positional argument; `codex resume <id> <prompt>` resumes. Like
-/// claude, a resume passes the role and the model again.
+/// claude, a resume passes the role and the model again. `approval = auto`
+/// adds `--dangerously-bypass-approvals-and-sandbox`: `-a never` alone
+/// keeps the sandbox, which blocks `regents channel post` (codex 0.172.0).
 fn codex_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Vec<String> {
     let mut argv = vec!["codex".to_owned()];
     if resume.is_some() {
         argv.push("resume".to_owned());
     }
+    argv.extend(auto_approval_flag(
+        agent,
+        "--dangerously-bypass-approvals-and-sandbox",
+    ));
     if !agent.role.is_empty() {
         argv.push("-c".to_owned());
         argv.push(format!(
@@ -235,12 +241,14 @@ fn codex_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Ve
 /// agy has no flag for the role: it runs the custom agent of
 /// `agy_role_file` (`--agent`). `--conversation <id>` resumes, and
 /// `--prompt-interactive` starts an interactive session with the prompt.
+/// `approval = auto` adds `--dangerously-skip-permissions` (agy 1.5.19).
 fn agy_argv(agent: &AgentDefinition, prompt: &str, resume: Option<&str>) -> Vec<String> {
     let mut argv = vec!["agy".to_owned()];
     if let Some(session_id) = resume {
         argv.push("--conversation".to_owned());
         argv.push(session_id.to_owned());
     }
+    argv.extend(auto_approval_flag(agent, "--dangerously-skip-permissions"));
     if !agent.role.is_empty() {
         argv.push("--agent".to_owned());
         argv.push(agy_agent_name(agent));
@@ -290,7 +298,8 @@ pub(crate) fn agy_role_file(agent: &AgentDefinition) -> Option<(PathBuf, String)
 /// claude takes the role through `--append-system-prompt`, which keeps its
 /// own system prompt, and the prompt as the positional argument of an
 /// interactive session. The role and the model hold only for one run
-/// (claude 2.1.332), so a resume passes them again.
+/// (claude 2.1.332), so a resume passes them again. `approval = auto` adds
+/// `--dangerously-skip-permissions`.
 fn claude_argv(
     agent: &AgentDefinition,
     prompt: &str,
@@ -302,6 +311,7 @@ fn claude_argv(
         session_flag.to_owned(),
         session_id.to_owned(),
     ];
+    argv.extend(auto_approval_flag(agent, "--dangerously-skip-permissions"));
     if !agent.role.is_empty() {
         argv.push("--append-system-prompt".to_owned());
         argv.push(agent.role.clone());
@@ -312,6 +322,12 @@ fn claude_argv(
     }
     argv.push(prompt.to_owned());
     argv
+}
+
+/// `flag`, the no-approval mode of the CLI, when the agent has
+/// `approval = auto`; `default` adds nothing, so the CLI can still block.
+fn auto_approval_flag(agent: &AgentDefinition, flag: &str) -> Option<String> {
+    (agent.approval == Approval::Auto).then(|| flag.to_owned())
 }
 
 /// The session ID of a new thread of `cli`: a new random version 4 UUID,
@@ -766,6 +782,41 @@ mod tests {
             ["agy", "--prompt-interactive", "p"]
         );
         assert_eq!(agy_role_file(&agent(AgentCli::Claude, None)), None);
+    }
+
+    // critério 23.1 e 23.2: auto adds the no-approval flag of each CLI to
+    // the launch and to the resume; default adds no flag.
+    #[test]
+    fn auto_approval_adds_the_flag_of_each_cli_and_default_adds_none() {
+        let flags = [
+            (AgentCli::Claude, "--dangerously-skip-permissions"),
+            (
+                AgentCli::Codex,
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            (AgentCli::Agy, "--dangerously-skip-permissions"),
+        ];
+        for (cli, flag) in flags {
+            let mut definition = agent(cli, None);
+            let default = [
+                launch_argv(&definition, "p", "sid"),
+                resume_argv(&definition, "p", "sid"),
+            ];
+            definition.approval = Approval::Auto;
+            for (plain, auto) in default.into_iter().zip([
+                launch_argv(&definition, "p", "sid"),
+                resume_argv(&definition, "p", "sid"),
+            ]) {
+                assert!(
+                    !plain.iter().any(|arg| arg.contains("dangerously")),
+                    "{plain:?}"
+                );
+                let mut without = auto.clone();
+                without.retain(|arg| arg != flag);
+                assert_eq!(without, plain, "only {flag} is new: {auto:?}");
+                assert_eq!(auto.len(), plain.len() + 1, "{auto:?}");
+            }
+        }
     }
 
     // critério 22.3: only claude takes a session ID from Regents.

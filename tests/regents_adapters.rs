@@ -42,20 +42,32 @@ struct FakeClis {
 impl FakeClis {
     /// Each fake writes its arguments (NUL separated) to `<cli>-args`,
     /// reports `working` and its session, posts `resposta de <cli>` to
-    /// `#geral` and exits.
+    /// `#geral` and exits. The fake `claude` reports no session: Regents
+    /// names it.
     fn install(sandbox: &Sandbox) -> Self {
         let bin = sandbox.base.join("bin");
         let out = sandbox.base.join("fake");
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&out).unwrap();
-        for (cli, source, session) in FAKES {
+        let session_reports = FAKES
+            .map(|(cli, source, session)| {
+                (
+                    cli,
+                    format!(
+                        "'{REGENTS_BIN}' pane report-agent-session \"$HERDR_PANE_ID\" --source {source} --agent {cli} --seq 1 --agent-session-id {session} --session-start-source startup > /dev/null"
+                    ),
+                )
+            })
+            .into_iter()
+            .chain([("claude", String::new())]);
+        for (cli, session_report) in session_reports {
             let script = format!(
                 r#"#!/bin/sh
 out='{out}'
 for arg in "$@"; do printf '%s\0' "$arg"; done > "$out/{cli}-args.tmp"
 mv "$out/{cli}-args.tmp" "$out/{cli}-args"
 '{regents}' pane report-agent "$HERDR_PANE_ID" --source custom:fake-{cli} --agent {cli} --state working > /dev/null
-'{regents}' pane report-agent-session "$HERDR_PANE_ID" --source {source} --agent {cli} --seq 1 --agent-session-id {session} --session-start-source startup > /dev/null
+{session_report}
 '{regents}' channel post geral "resposta de {cli}" > /dev/null
 "#,
                 out = out.display(),
@@ -243,4 +255,67 @@ fn each_fake_cli_gets_the_role_and_the_model_and_a_reply_resumes_its_session() {
     assert_eq!(resumed[resumed.len() - 2], session, "{resumed:?}");
     assert_eq!(flag_value(&resumed, "-m"), "gpt-5.5");
     assert!(resumed.last().unwrap().contains("continue"), "{resumed:?}");
+}
+
+/// The arguments that each fake CLI gets for a thread of an agent with
+/// `approval` (`None`: no key in the file): one agent of each CLI, all
+/// mentioned in one message.
+fn launch_args_with_approval(approval: Option<&str>) -> Vec<(&'static str, Vec<String>)> {
+    let sandbox = Sandbox::new();
+    let fakes = FakeClis::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&fakes.env(&sandbox));
+    let folder = sandbox.folder("projeto");
+    let added = sandbox.cli(&["workspace", "add", folder.to_str().unwrap()]);
+    assert_eq!(added["type"], "workspace_added", "{added}");
+    let line = approval.map_or(String::new(), |value| format!("approval = \"{value}\"\n"));
+    for (name, cli) in [("cla", "claude"), ("rev", "codex"), ("gem", "agy")] {
+        fs::write(
+            folder.join(format!(".regents/agents/{name}.md")),
+            format!("+++\nname = \"{name}\"\ncli = \"{cli}\"\n{line}+++\nVocê é {name}.\n"),
+        )
+        .unwrap();
+    }
+
+    sandbox.cli(&["channel", "post", "geral", "@cla", "@rev", "@gem", "olhem"]);
+
+    ["claude", "codex", "agy"]
+        .into_iter()
+        .map(|cli| (cli, fakes.take_args(cli)))
+        .collect()
+}
+
+// critério 23.1
+#[test]
+fn with_auto_approval_each_fake_cli_gets_its_no_approval_flag() {
+    let expected = [
+        ("claude", "--dangerously-skip-permissions"),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+        ("agy", "--dangerously-skip-permissions"),
+    ];
+
+    for ((cli, args), (_, flag)) in launch_args_with_approval(Some("auto"))
+        .into_iter()
+        .zip(expected)
+    {
+        assert!(
+            args.iter().any(|arg| arg == flag),
+            "{cli} without {flag}: {args:?}"
+        );
+    }
+}
+
+// critério 23.2
+#[test]
+fn with_default_approval_no_fake_cli_gets_an_extra_flag() {
+    for approval in [Some("default"), None] {
+        for (cli, args) in launch_args_with_approval(approval) {
+            assert!(
+                !args.iter().any(|arg| arg.contains("dangerously")
+                    || arg.starts_with("--permission-mode")
+                    || arg == "-a"
+                    || arg.starts_with("--ask-for-approval")),
+                "{cli} with {approval:?}: {args:?}"
+            );
+        }
+    }
 }
