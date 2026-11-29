@@ -52,7 +52,7 @@ mouse_capture = false
 
 ## Chief of Staff
 
-Regents では、Chief of Staff はワークスペースの予約済みエージェントです。構造コマンド（`regents agent create`、`regents agent remove`、`regents agent add-from-library`、`regents channel create`、`rename`、`set-default`）を実行できるのは、あなたと Chief of Staff だけです。Chief of Staff は削除できません。ほかのエージェントのスレッドが構造コマンドを実行すると、サーバーはそれを拒否し、Chief of Staff に依頼するようエージェントに伝えます。
+Regents では、Chief of Staff はワークスペースの予約済みエージェントです。構造コマンド（`regents agent create`、`regents agent remove`、`regents agent add-from-library`、`regents channel create`、`rename`、`set-default`、`regents wiki add`）を実行できるのは、あなたと Chief of Staff だけです。Chief of Staff は削除できません。ほかのエージェントのスレッドが構造コマンドを実行すると、サーバーはそれを拒否し、Chief of Staff に依頼するようエージェントに伝えます。
 
 サーバーは、環境変数の資格情報（`REGENTS_THREAD_ID` と `REGENTS_THREAD_TOKEN`）でスレッドを識別します。資格情報のないコマンドはあなたからのものです。このチェックは誤操作を防ぐためのものです。セキュリティ境界ではありません（not a security boundary）。すべてのエージェントはあなたのユーザーとして実行され、ファイルシステム上の `.regents/` を直接編集できます。サンドボックスやエージェント間の分離として使わないでください。
 

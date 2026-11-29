@@ -21,7 +21,8 @@ use serde_json::Value;
 /// when that file exists (the file `post-<thread id>` first, for one thread), waits for the file `go`, reports `idle` and then
 /// stays alive, as an interactive CLI does. Before that, the thread
 /// `<id>` runs `channel create` with the contents of the file `create-<id>`
-/// when that file exists, and writes the JSON output to `created`. After that post it also posts with
+/// when that file exists, and writes the JSON output to `created`; it runs `wiki add` with the
+/// contents of the file `wiki-<id>` the same way, into `wiki-added`. After that post it also posts with
 /// an invalid credential, posts to the workspace named in the file `other`
 /// when that file exists, and reads the channel.
 struct FakeClaude {
@@ -47,6 +48,11 @@ create="$out/create-$REGENTS_THREAD_ID"
 if [ -f "$create" ]; then
   '{regents}' channel create "$(cat "$create")" > "$out/created.tmp" 2>&1
   mv "$out/created.tmp" "$out/created"
+fi
+wiki="$out/wiki-$REGENTS_THREAD_ID"
+if [ -f "$wiki" ]; then
+  '{regents}' wiki add "$(cat "$wiki")" > "$out/wiki-added.tmp" 2>&1
+  mv "$out/wiki-added.tmp" "$out/wiki-added"
 fi
 post="$out/post-$REGENTS_THREAD_ID"
 [ -f "$post" ] || post="$out/post"
@@ -228,6 +234,31 @@ fn a_mention_opens_a_hidden_thread_that_ends_done_with_its_session() {
         wait_until(Duration::from_secs(10), || !process_exists(pid)),
         "the CLI process {pid} is still running after done"
     );
+}
+
+// critério 28.3
+#[test]
+fn the_initial_prompt_points_at_the_wiki_index_without_its_content() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    fs::write(
+        folder.join(".regents/wiki/index.md"),
+        "# Índice\n- segredo-da-wiki\n",
+    )
+    .unwrap();
+
+    sandbox.cli(&["channel", "post", "geral", "@chief", "olá"]);
+
+    let args = fake.wait_for_args();
+    let prompt = args.last().unwrap();
+    assert!(
+        prompt.contains("A wiki do workspace começa em .regents/wiki/index.md."),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("segredo-da-wiki"), "{prompt}");
+    fake.finish_turn();
 }
 
 #[test]
@@ -1013,6 +1044,38 @@ fn a_thread_of_a_common_agent_that_creates_a_channel_is_told_to_ask_the_chief_of
     assert_eq!(
         sandbox.cli_error(&["channel", "read", "deploy"])["code"],
         "channel_not_found"
+    );
+    fake.finish_turn();
+}
+
+// `wiki add` is a structure command (#21, #28): a common agent is refused.
+#[test]
+fn a_thread_of_a_common_agent_that_adds_a_wiki_source_is_told_to_ask_the_chief_of_staff() {
+    let sandbox = Sandbox::new();
+    let fake = FakeClaude::install(&sandbox);
+    fs::write(fake.out.join("wiki-t1"), "https://example.com").unwrap();
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    add_claude_agent(&folder, "reviewer");
+
+    sandbox.cli(&[
+        "channel",
+        "post",
+        "geral",
+        "@reviewer",
+        "ingere example.com",
+    ]);
+    let refused = fake.wait_for_output("wiki-added");
+
+    assert_eq!(
+        refused["error"]["code"], "structure_command_denied",
+        "{refused}"
+    );
+    assert_eq!(
+        fs::read_dir(folder.join(".regents/wiki/raw"))
+            .unwrap()
+            .count(),
+        0
     );
     fake.finish_turn();
 }

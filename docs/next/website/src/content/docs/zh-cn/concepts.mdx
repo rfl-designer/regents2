@@ -52,7 +52,7 @@ mouse_capture = false
 
 ## Chief of Staff
 
-在 Regents 中，Chief of Staff 是工作区的保留智能体。只有你和 Chief of Staff 可以运行结构命令：`regents agent create`、`regents agent remove`、`regents agent add-from-library`，以及 `regents channel create`、`rename` 和 `set-default`。Chief of Staff 不能被删除。当其他智能体的线程运行结构命令时，服务器会拒绝，并告诉该智能体去请 Chief of Staff 处理。
+在 Regents 中，Chief of Staff 是工作区的保留智能体。只有你和 Chief of Staff 可以运行结构命令：`regents agent create`、`regents agent remove`、`regents agent add-from-library`，`regents channel create`、`rename` 和 `set-default`，以及 `regents wiki add`。Chief of Staff 不能被删除。当其他智能体的线程运行结构命令时，服务器会拒绝，并告诉该智能体去请 Chief of Staff 处理。
 
 服务器通过线程环境中的凭据（`REGENTS_THREAD_ID` 和 `REGENTS_THREAD_TOKEN`）识别线程。没有该凭据的命令来自你。这项检查用于防止误操作，它不是安全边界（not a security boundary）：所有智能体都以你的用户身份运行，可以直接在文件系统上编辑 `.regents/`。不要把它当作沙箱，也不要依赖它在智能体之间提供隔离。
 

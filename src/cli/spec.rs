@@ -48,7 +48,9 @@ pub(super) fn command() -> Command {
         .subcommand(integration_command())
         .subcommand(plugin_command());
     let command = if crate::build_info::is_regents() {
-        command.subcommand(super::thread_bindings::command())
+        command
+            .subcommand(super::thread_bindings::command())
+            .subcommand(super::wiki_bindings::command())
     } else {
         command
     };

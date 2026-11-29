@@ -38,6 +38,7 @@ pub(crate) mod tab;
 mod target;
 pub(crate) mod thread_bindings;
 mod title;
+pub(crate) mod wiki_bindings;
 mod workspace;
 pub(crate) mod workspace_bindings;
 pub(crate) mod worktree;
@@ -155,6 +156,9 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "thread" if crate::build_info::is_regents() => {
             run_json_request(thread_bindings::thread_request(&args[2..]))?
         }
+        "wiki" if crate::build_info::is_regents() => {
+            run_json_request(wiki_bindings::request(&args[2..]))?
+        }
         "terminal" => run_terminal_command(&args[2..])?,
         "pane" => pane::run_pane_command(&args[2..])?,
         "plugin" => plugin::run_plugin_command(&args[2..])?,
@@ -178,6 +182,7 @@ fn api_group(name: &str) -> Option<clap::Command> {
         "plugin" => plugin::command(),
         "channel" if crate::build_info::is_regents() => channel_bindings::command(),
         "thread" if crate::build_info::is_regents() => thread_bindings::command(),
+        "wiki" if crate::build_info::is_regents() => wiki_bindings::command(),
         _ => return None,
     })
 }
