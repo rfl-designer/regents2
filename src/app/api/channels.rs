@@ -137,20 +137,29 @@ impl App {
                 .filter(|value| !value.is_empty())
         };
         let thread_id = present(params.thread_id);
-        self.post_author(
+        let author = self.post_author(
             &state_dir,
             thread_id.as_deref(),
             present(params.thread_token).as_deref(),
         )?;
-        let (problems, message_id) = self
-            .lint_wiki(
+        // The Chief of Staff that lints its own work fixes the problems
+        // itself: a report would open a second thread of it.
+        let by_chief = author.kind == AuthorKind::Agent
+            && agents::list(&state_dir)
+                .iter()
+                .any(|agent| agent.reserved && agent.name == author.id);
+        let (problems, message_id) = if by_chief {
+            wiki::lint(&state_dir.join("wiki"))
+                .map(|problems| (problems, None))
+                .map_err(|err| err.to_string())
+        } else {
+            self.lint_wiki(
                 &state_dir,
                 crate::app::threads::LINT_CHANNEL,
                 thread_id.as_deref(),
             )
-            .map_err(|err| {
-                error_body("wiki_lint_failed", format!("the wiki lint failed: {err}"))
-            })?;
+        }
+        .map_err(|err| error_body("wiki_lint_failed", format!("the wiki lint failed: {err}")))?;
         Ok(ResponseResult::WikiLinted {
             workspace_id: self.public_workspace_id(index),
             problems,

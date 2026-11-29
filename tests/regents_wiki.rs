@@ -312,3 +312,81 @@ fn a_chain_of_lint_reports_stops_at_the_delegation_depth() {
     assert_eq!(lint_reports(&sandbox).len(), 3);
     assert_eq!(threads(&sandbox).len(), 3);
 }
+
+// critério 29.3: two threads of the Chief of Staff run at the same time and
+// only one changes the wiki. The change gives one report, not one per thread.
+#[test]
+fn two_running_chief_threads_and_one_wiki_change_give_one_report() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let _folder = add_workspace(&sandbox, "projeto");
+    sandbox.cli(&["channel", "create", "dev"]);
+    // t1 changes nothing and runs until t2 wrote its page.
+    fake.edit(
+        "t1",
+        "i=0; while [ ! -f .regents/t2-wrote ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n",
+    );
+    fake.edit(
+        "t2",
+        "printf '# Nova\\n' > .regents/wiki/nova.md; touch .regents/t2-wrote\n",
+    );
+
+    sandbox.cli(&["channel", "post", "geral", "@chief", "leia"]);
+    assert!(wait_until(Duration::from_secs(10), || threads(&sandbox)
+        .len()
+        == 1));
+    sandbox.cli(&["channel", "post", "dev", "@chief", "escreva"]);
+    // t1, t2 and t3, the thread of the one report.
+    wait_for_ended_threads(&sandbox, 3);
+
+    assert!(!wait_until(Duration::from_millis(500), || threads(
+        &sandbox
+    )
+    .len()
+        > 3));
+    let mut reports = lint_reports(&sandbox);
+    let dev = sandbox.cli(&["channel", "read", "dev"]);
+    reports.extend(
+        dev["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["author"]["kind"] == "system" && m["body"].as_str().unwrap().contains("lint")
+            })
+            .cloned(),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+}
+
+// critério 29.4: the Chief of Staff that runs `wiki lint` in its thread gets
+// the problems, and no report opens another thread of it.
+#[test]
+fn wiki_lint_from_a_chief_thread_returns_the_problems_and_posts_nothing() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    write_synthetic_wiki(&folder);
+    let out = sandbox.base.join("lint-out.json");
+    fake.edit(
+        "t1",
+        &format!("'{REGENTS_BIN}' wiki lint > '{}'\n", out.display()),
+    );
+
+    sandbox.cli(&["channel", "post", "geral", "@chief", "confira", "a", "wiki"]);
+    wait_for_ended_threads(&sandbox, 1);
+
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    let linted = &raw["result"];
+    assert_eq!(linted["type"], "wiki_linted", "{linted}");
+    assert_eq!(linted["problems"].as_array().unwrap().len(), 4, "{linted}");
+    assert!(linted.get("message_id").is_none(), "{linted}");
+    assert!(!wait_until(Duration::from_millis(500), || threads(
+        &sandbox
+    )
+    .len()
+        > 1));
+    assert_eq!(lint_reports(&sandbox), Vec::<Value>::new());
+}

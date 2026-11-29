@@ -1335,14 +1335,26 @@ impl App {
             }
         }
         self.end_pending_mention(&thread.state_dir, &thread.thread_id);
-        if thread
+        if let Some(before) = thread
             .wiki_before
-            .is_some_and(|before| before != wiki::fingerprint(&thread.state_dir.join("wiki")))
+            .filter(|before| *before != wiki::fingerprint(&thread.state_dir.join("wiki")))
         {
-            // A thread without a channel (a direct conversation) reports in `#geral`.
-            let channel = thread.channel.as_deref().unwrap_or(LINT_CHANNEL);
-            if let Err(err) = self.lint_wiki(&thread.state_dir, channel, Some(&thread.thread_id)) {
-                tracing::warn!(thread = %thread.thread_id, %err, "cannot lint the wiki");
+            // Another running thread of the Chief of Staff lints at its end,
+            // so the change gives one report and not two.
+            if let Some(other) = self
+                .running_threads
+                .values_mut()
+                .find(|other| other.state_dir == thread.state_dir && other.wiki_before.is_some())
+            {
+                other.wiki_before = Some(before);
+            } else {
+                // A thread without a channel (a direct conversation) reports in `#geral`.
+                let channel = thread.channel.as_deref().unwrap_or(LINT_CHANNEL);
+                if let Err(err) =
+                    self.lint_wiki(&thread.state_dir, channel, Some(&thread.thread_id))
+                {
+                    tracing::warn!(thread = %thread.thread_id, %err, "cannot lint the wiki");
+                }
             }
         }
         // The slot is free.

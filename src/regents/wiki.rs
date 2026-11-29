@@ -293,16 +293,31 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
 
 /// The local targets of the Markdown links `[text](target)` in `text`,
 /// without an anchor or a title. A target with a scheme (`https:`,
-/// `mailto:`) is no file of the wiki.
+/// `mailto:`) is no file of the wiki. Fenced blocks and inline code are no
+/// links: `handlers[name](event)` is code.
 fn links(text: &str) -> Vec<&str> {
-    text.match_indices("](")
-        .filter_map(|(at, _)| {
-            let rest = &text[at + 2..];
-            let target = rest[..rest.find(')')?].split_whitespace().next()?;
-            let target = target.trim_matches(['<', '>']).split('#').next()?;
-            (!target.is_empty() && !target.contains(':')).then_some(target)
-        })
-        .collect()
+    let mut fenced = false;
+    let mut targets = Vec::new();
+    for line in text.lines() {
+        let start = line.trim_start();
+        if start.starts_with("```") || start.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // The odd segments of a split on '`' are inline code.
+        for prose in line.split('`').step_by(2) {
+            targets.extend(prose.match_indices("](").filter_map(|(at, _)| {
+                let rest = &prose[at + 2..];
+                let target = rest[..rest.find(')')?].split_whitespace().next()?;
+                let target = target.trim_matches(['<', '>']).split('#').next()?;
+                (!target.is_empty() && !target.contains(':')).then_some(target)
+            }));
+        }
+    }
+    targets
 }
 
 /// True when `text` has `name` as a whole file name: no letter, digit,
@@ -457,6 +472,13 @@ mod tests {
         assert!(report.starts_with("@chief "), "{report}");
         assert_eq!(report.lines().count(), 5, "{report}");
         std::fs::remove_dir_all(wiki).unwrap();
+    }
+
+    // critério 29.1: code is no link, so it gives no broken link.
+    #[test]
+    fn links_in_code_are_no_links() {
+        let text = "[A](a.md) `[x](y.md)` b\n```js\nhandlers[name](event)\n```\n~~~\nf[0](z)\n~~~\n[B](b.md)\n";
+        assert_eq!(links(text), ["a.md", "b.md"]);
     }
 
     // critério 29.2: the new wiki and a wiki of one indexed page are sound.
