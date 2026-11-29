@@ -1,12 +1,12 @@
 //! Thread and agent definition commands (Regents): `thread.list`,
 //! `thread.get`, `thread.open`, `thread.resume`, `thread.accept`, `thread.fork` and
-//! `agent.definition.list`.
+//! the `agent.definition.*` commands.
 
 use crate::api::schema::{
-    AgentApproval, AgentCliKind, AgentDefinitionCreateParams, AgentDefinitionInfo,
-    AgentDefinitionListParams, AgentDefinitionRemoveParams, AgentIsolation, ErrorBody,
-    ResponseResult, ThreadDecisionParams, ThreadInfo, ThreadListParams, ThreadOpenParams,
-    ThreadOriginKind, ThreadState,
+    AgentApproval, AgentCliKind, AgentDefinitionAddFromLibraryParams, AgentDefinitionCreateParams,
+    AgentDefinitionInfo, AgentDefinitionListParams, AgentDefinitionRemoveParams, AgentIsolation,
+    ErrorBody, ResponseResult, ThreadDecisionParams, ThreadInfo, ThreadListParams,
+    ThreadOpenParams, ThreadOriginKind, ThreadState,
 };
 use crate::app::threads::ThreadPopupError;
 use crate::app::App;
@@ -111,6 +111,47 @@ impl App {
                 })
             });
         match removed {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    pub(super) fn handle_agent_definition_library_list(id: String) -> String {
+        let agents = agents::list(&agents::library_root());
+        encode_success(
+            id,
+            ResponseResult::AgentDefinitionLibraryList {
+                agents: agents.iter().map(agent_definition_info).collect(),
+            },
+        )
+    }
+
+    pub(super) fn handle_agent_definition_add_from_library(
+        &mut self,
+        id: String,
+        params: AgentDefinitionAddFromLibraryParams,
+    ) -> String {
+        let added = self
+            .folder_state_dir(params.workspace_id)
+            .and_then(|(index, state_dir)| {
+                self.require_structure_caller(
+                    &state_dir,
+                    params.thread_id.as_deref(),
+                    params.thread_token.as_deref(),
+                    "add an agent from the library",
+                )?;
+                let agent = agents::add_from_library(
+                    &agents::library_root(),
+                    &state_dir,
+                    params.name.trim(),
+                )
+                .map_err(agent_error)?;
+                Ok(ResponseResult::AgentDefinitionCreated {
+                    workspace_id: self.public_workspace_id(index),
+                    agent: agent_definition_info(&agent),
+                })
+            });
+        match added {
             Ok(result) => encode_success(id, result),
             Err(error) => encode_error_body(id, error),
         }

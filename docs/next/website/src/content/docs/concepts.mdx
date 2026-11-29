@@ -52,9 +52,13 @@ Each client tracks which completions it has displayed. Viewing a completion in o
 
 ## Chief of Staff
 
-In Regents, the Chief of Staff is the reserved agent of a workspace. Only you and the Chief of Staff can run structure commands: `regents agent create` and `regents agent remove`, and `regents channel create`, `rename` and `set-default`. The Chief of Staff cannot be removed. When a thread of another agent runs a structure command, the server refuses it and tells the agent to ask the Chief of Staff.
+In Regents, the Chief of Staff is the reserved agent of a workspace. Only you and the Chief of Staff can run structure commands: `regents agent create`, `regents agent remove` and `regents agent add-from-library`, and `regents channel create`, `rename` and `set-default`. The Chief of Staff cannot be removed. When a thread of another agent runs a structure command, the server refuses it and tells the agent to ask the Chief of Staff.
 
 The server identifies a thread by the credential in its environment (`REGENTS_THREAD_ID` and `REGENTS_THREAD_TOKEN`). A command without that credential comes from you. This check prevents mistakes. It is not a security boundary: every agent runs as your user and can edit `.regents/` directly on the filesystem. Do not use it as a sandbox or as isolation between agents.
+
+## Agent library
+
+The agent library is a global collection of agents in the Regents configuration directory (`~/.config/regents/agents/`), outside every workspace. Its files have the same format as the agent files in `.regents/agents/`. `regents agent library list` lists them. `regents agent add-from-library <name>` copies an agent into the workspace. The workspace keeps a copy and never a reference: a later edit of the library does not change it. A name that the workspace already has is refused.
 
 ## Session
 

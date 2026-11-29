@@ -338,6 +338,10 @@ pub enum ResponseResult {
         workspace_id: String,
         name: String,
     },
+    /// The agents of the global agent library, outside every workspace.
+    AgentDefinitionLibraryList {
+        agents: Vec<super::threads::AgentDefinitionInfo>,
+    },
     ChannelCreated {
         workspace_id: String,
         channel: String,

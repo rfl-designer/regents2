@@ -169,6 +169,8 @@ operations::define_operations! {
     ChannelSetDefault(ChannelSetDefaultParams) => "channel.set_default", false, false;
     AgentDefinitionCreate(AgentDefinitionCreateParams) => "agent.definition.create", false, false;
     AgentDefinitionRemove(AgentDefinitionRemoveParams) => "agent.definition.remove", false, false;
+    AgentDefinitionLibraryList(EmptyParams) => "agent.definition.library.list", false, false;
+    AgentDefinitionAddFromLibrary(AgentDefinitionAddFromLibraryParams) => "agent.definition.add_from_library", false, false;
 }
 
 #[cfg(test)]

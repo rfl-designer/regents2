@@ -1321,6 +1321,12 @@ impl App {
             Method::AgentDefinitionRemove(params) => {
                 return self.handle_agent_definition_remove(request.id, params);
             }
+            Method::AgentDefinitionLibraryList(_) => {
+                return Self::handle_agent_definition_library_list(request.id);
+            }
+            Method::AgentDefinitionAddFromLibrary(params) => {
+                return self.handle_agent_definition_add_from_library(request.id, params);
+            }
             Method::ChannelOpen(params) => {
                 return self.handle_channel_open(request.id, params);
             }

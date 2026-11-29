@@ -1479,6 +1479,39 @@
     },
     "request": {
       "$defs": {
+        "AgentDefinitionAddFromLibraryParams": {
+          "description": "`agent.definition.add_from_library`: a structure command (#25). It\ncopies the library agent `name` into the workspace.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the copy: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "AgentDefinitionCreateParams": {
           "description": "`agent.definition.create`: a structure command (#21), for you or the\nChief of Staff only.",
           "properties": {
@@ -7364,6 +7397,38 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.library.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.add_from_library",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionAddFromLibraryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -12086,6 +12151,26 @@
                 "type",
                 "workspace_id",
                 "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The agents of the global agent library, outside every workspace.",
+              "properties": {
+                "agents": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentDefinitionInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_definition_library_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agents"
               ],
               "type": "object"
             },
