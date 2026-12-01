@@ -140,6 +140,22 @@ just check              # formatting check + cargo nextest + maintenance script 
 
 Run `just check` before committing unless Can explicitly accepts narrower validation. Do not bypass failing checks; fix the failure or explain exactly why a narrower check is enough.
 
+### Fast local verification loop and test-time budget
+
+Keep local verification fast during development (baseline on macOS with a warm `target/`: ~25 s for `just lint`, ~2m 37s for the full macOS CI suite) and prevent compile or test times from drifting upward as new code is added.
+
+- **Tiered verification during development:**
+  - **Inner loop (per edit):** run targeted tests only — `TMPDIR=/tmp just test-one <filter>` or `TMPDIR=/tmp cargo nextest run --locked -E '<filter>'` for the touched module/binary — instead of the full 4,400+ test suite.
+  - **Milestone check:** run `just lint` (`cargo fmt --check` + `cargo clippy --all-targets --locked -- -D warnings`) and only the auxiliary suites relevant to the changed files (`just maintenance-test`, `just ui-hot-path-architecture-test`, `just integration-assets-test`, `just docs-contract-test`).
+  - **Final gate (once before committing/PR):** run the full suite once (`TMPDIR=/tmp just check`, or `TMPDIR=/tmp just ci 'not binary(live_handoff)'` + `just docs-contract-test` on macOS when `windows-cross` is not installed). Do not repeat full-suite runs back-to-back without new changes.
+- **Protect incremental build caches:**
+  - Never run `cargo clean` during normal development, and avoid toggling `RUSTFLAGS`, build profiles (`--release`), Cargo feature sets, or `LIBGHOSTTY_VT_*` env vars mid-iteration, as doing so invalidates `target/` and forces multi-minute rebuilds.
+  - On macOS, set `TMPDIR=/tmp` when running `cargo nextest` or `just integration-assets-test` from environments with long `TMPDIR` paths so Unix domain sockets do not hit the 104-byte `sun_path` limit and abort a run.
+- **Test-time budget for new tests:**
+  - Prefer pure in-memory unit tests (`AppState::test_new()`, `Workspace::test_new()`, in-memory fakes) over spawning real PTYs, subprocesses, or live servers unless testing process/socket boundaries directly.
+  - Avoid fixed wall-clock `sleep()` waits in tests; synchronize via channels, deterministic clocks, or tight bounded polling. Target < 100 ms per unit test and investigate anything `nextest` flags as `slow`.
+  - Avoid adding new top-level integration test files (`tests/*.rs`) unnecessarily — each file compiles and links as a separate binary, increasing incremental link time. Group new tests into existing unit modules or existing integration test binaries when appropriate.
+
 Windows MSVC cross-compilation from Unix requires SDK/CRT headers and libraries.
 Install `xwin` with `cargo install xwin --locked`, then run
 `just setup-windows-cross` once and accept Microsoft's SDK license when prompted.
