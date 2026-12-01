@@ -17,6 +17,7 @@ fn thread(id: &str, agent: &str, channel: &str, state: ThreadState) -> ThreadInf
         opener_thread_id: None,
         depth: 0,
         isolation: None,
+        worktree_path: None,
         state,
         agent_status: None,
         end_reason: None,
@@ -261,5 +262,114 @@ fn a_queued_thread_shows_its_place_and_that_the_queue_waits_for_an_approval() {
     assert!(
         line(&lines, "@reviewer t2").contains("queue 1"),
         "{lines:#?}"
+    );
+}
+
+// critério 19.2 (ação no índice) e 19.3: only the resume action of an
+// interrupted row asks for a resume; a click on the row only opens it.
+#[test]
+fn the_resume_action_of_an_interrupted_thread_asks_the_server_to_resume_it() {
+    let mut state = state_with_threads(
+        vec![
+            thread("t2", "chief", "geral", ThreadState::Interrupted),
+            thread("t1", "chief", "geral", ThreadState::Done),
+        ],
+        surface(),
+    );
+    let lines = sidebar_lines(&mut state);
+    assert_eq!(state.hits.thread_resumes.len(), 1, "{lines:#?}");
+    let (action, _, thread_id) = state.hits.thread_resumes[0].clone();
+    assert_eq!(thread_id, "t2");
+    // The whole row: the action must not cover the agent or the thread ID.
+    assert_eq!(lines[action.y as usize].trim_end(), "   · @chief t2 resume");
+    let row_text = &lines[action.y as usize];
+    let start = row_text[..row_text.find("resume").unwrap()].chars().count();
+    assert_eq!(
+        (action.x as usize, action.width),
+        (start, 6),
+        "the action covers the word resume"
+    );
+
+    let resumed = click(&mut state, action.x, action.y);
+    let (row, _, _) = state.hits.threads[0].clone();
+    let opened = click(&mut state, row.x, row.y);
+
+    let params = crate::api::schema::ThreadOpenParams {
+        workspace_id: Some("ws_1".into()),
+        thread_id: "t2".into(),
+    };
+    assert_eq!(
+        endpoint_methods(&resumed),
+        [&Method::ThreadResume(params.clone())]
+    );
+    assert_eq!(endpoint_methods(&opened), [&Method::ThreadOpen(params)]);
+}
+
+// critério 26.2: a direct conversation has no channel and lists in the
+// "direct" group of the index.
+#[test]
+fn a_direct_conversation_lists_in_the_direct_group() {
+    let direct = ThreadInfo {
+        origin: crate::api::schema::ThreadOriginKind::Direct,
+        channel: None,
+        origin_message_id: None,
+        ..thread("t2", "chief", "", ThreadState::Active)
+    };
+    let mut state = state_with_threads(
+        vec![direct, thread("t1", "chief", "geral", ThreadState::Done)],
+        surface(),
+    );
+
+    let lines = sidebar_lines(&mut state);
+
+    let row = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line.trim() == text || line.contains(&format!("{text} ")))
+            .unwrap_or_else(|| panic!("no {text} row: {lines:#?}"))
+    };
+    assert_eq!(row("@chief t2"), row("direct") + 1, "{lines:#?}");
+    assert_eq!(row("@chief t1"), row("#geral") + 1, "{lines:#?}");
+}
+
+// critério 27.1 (ação no popup): the popup of a running thread has a pin
+// action on its top border, and a click on it asks the server to pin the
+// thread. A popup that shows no running thread has no pin action.
+#[test]
+fn the_pin_action_of_a_thread_popup_asks_the_server_to_pin_the_thread() {
+    let params = crate::api::schema::ThreadOpenParams {
+        workspace_id: Some("ws_1".into()),
+        thread_id: "t1".into(),
+    };
+    let running = || vec![thread("t1", "chief", "geral", ThreadState::Active)];
+    let mut state = state_with_threads(running(), surface_with_popup());
+    let mut projected = state.snapshot.as_deref().unwrap().clone();
+    projected.popup_thread = Some(params.clone());
+    state.set_snapshot(Box::new(projected));
+
+    let frame = state.compose(106, 30).expect("composed frame");
+    let pin = state.hits.popup_pin;
+    let popup = state.hits.popup.clone().expect("a popup hit");
+    let text: String = (pin.x..pin.right())
+        .map(|x| {
+            frame.cells[usize::from(pin.y) * frame.width as usize + usize::from(x)]
+                .symbol
+                .as_str()
+        })
+        .collect();
+    assert_eq!(text, " pin ");
+    assert_eq!(pin.y, popup.rect.y, "the action is on the top border");
+    let pinned = click(&mut state, pin.x + 1, pin.y);
+
+    assert_eq!(endpoint_methods(&pinned), [&Method::ThreadPin(params)]);
+
+    let mut other = state_with_threads(running(), surface_with_popup());
+    other.compose(106, 30).expect("composed frame");
+    assert_eq!(other.hits.popup_pin, Rect::default());
+    let clicked = click(&mut other, pin.x + 1, pin.y);
+    assert!(
+        endpoint_methods(&clicked).is_empty(),
+        "{:?}",
+        clicked.actions
     );
 }

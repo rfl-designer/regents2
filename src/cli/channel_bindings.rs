@@ -7,7 +7,7 @@ use clap::Command;
 
 use crate::api::schema::channels::{
     ChannelCreateProjection, ChannelOpenProjection, ChannelPostProjection, ChannelReadProjection,
-    ChannelRenameProjection,
+    ChannelRenameProjection, ChannelSetDefaultProjection,
 };
 use crate::api::schema::{Method, Request};
 
@@ -27,6 +27,15 @@ pub(crate) fn new_channel_name() -> Input<String> {
         Ok(())
     })
     .value_name("NEW_NAME")
+}
+
+/// The default agent of `channel set-default`; an empty value removes it.
+pub(crate) fn default_agent() -> Input<Option<String>> {
+    Input::positional("agent", 1, |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .value_name("AGENT")
 }
 
 /// The message text: every word after the channel name, joined by spaces.
@@ -62,7 +71,7 @@ pub(crate) fn limit() -> Input<Option<u32>> {
     .help("Show at most N of the most recent messages")
 }
 
-const LEAVES: [Leaf; 5] = [
+const LEAVES: [Leaf; 6] = [
     Leaf {
         name: "create",
         about: "Create a channel",
@@ -76,6 +85,15 @@ const LEAVES: [Leaf; 5] = [
         id: "cli:channel:rename",
         arguments: ChannelRenameProjection::arguments,
         method: |matches| ChannelRenameProjection::from_matches(matches).map(Method::ChannelRename),
+    },
+    Leaf {
+        name: "set-default",
+        about: "Set the default agent of a channel; an empty agent (\"\") removes it",
+        id: "cli:channel:set-default",
+        arguments: ChannelSetDefaultProjection::arguments,
+        method: |matches| {
+            ChannelSetDefaultProjection::from_matches(matches).map(Method::ChannelSetDefault)
+        },
     },
     Leaf {
         name: "post",
@@ -158,10 +176,15 @@ pub(crate) fn command() -> Command {
 pub(crate) fn request(args: &[String]) -> Result<Request, ParseError> {
     let cwd = std::env::current_dir().map_err(ParseError::Io)?;
     let mut request = request_in(args, &cwd)?;
-    if let Method::ChannelPost(params) = &mut request.method {
-        params.origin_thread_id = env_value(crate::regents::THREAD_ID_ENV_VAR);
-        params.thread_token = env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
-    }
+    let (thread_id, thread_token) = match &mut request.method {
+        Method::ChannelPost(params) => (&mut params.origin_thread_id, &mut params.thread_token),
+        Method::ChannelCreate(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::ChannelRename(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::ChannelSetDefault(params) => (&mut params.thread_id, &mut params.thread_token),
+        _ => return Ok(request),
+    };
+    *thread_id = env_value(crate::regents::THREAD_ID_ENV_VAR);
+    *thread_token = env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
     Ok(request)
 }
 
@@ -178,7 +201,8 @@ pub(super) fn env_value(var: &str) -> Option<String> {
 /// Builds the request of a command run in `cwd`. Without `--workspace`, the
 /// workspace is the folder that holds `cwd`, so a command that an agent runs
 /// in its workspace posts there (ADR-0003: the folder is the identity). The
-/// server uses the active workspace when `cwd` is in no workspace folder.
+/// command of a thread in a folder of no workspace, as a git worktree, uses
+/// the workspace of the thread; else the server uses the active workspace.
 fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
     let mut request = projection::group_request(command(), &LEAVES, args)?;
     let workspace_id = match &mut request.method {
@@ -187,12 +211,20 @@ fn request_in(args: &[String], cwd: &Path) -> Result<Request, ParseError> {
         Method::ChannelOpen(params) => &mut params.workspace_id,
         Method::ChannelCreate(params) => &mut params.workspace_id,
         Method::ChannelRename(params) => &mut params.workspace_id,
+        Method::ChannelSetDefault(params) => &mut params.workspace_id,
         _ => return Ok(request),
     };
     if workspace_id.is_none() {
-        *workspace_id = crate::regents::folder::folder_workspace_id(cwd);
+        *workspace_id = cwd_workspace_id(cwd);
     }
     Ok(request)
+}
+
+/// The workspace of a command without `--workspace`: the folder that holds
+/// `cwd`, else the workspace of the thread that runs the command.
+pub(super) fn cwd_workspace_id(cwd: &Path) -> Option<String> {
+    crate::regents::folder::folder_workspace_id(cwd)
+        .or_else(|| env_value(crate::regents::WORKSPACE_ID_ENV_VAR))
 }
 
 #[cfg(test)]
@@ -313,6 +345,20 @@ mod tests {
                 "params": {"workspace_id": "w1", "channel": "deploy", "new_name": "release"}
             })
         );
+    }
+
+    #[test]
+    fn set_default_sends_the_channel_and_the_agent() {
+        assert_eq!(
+            parse(&["set-default", "--workspace", "w1", "geral", "chief"]),
+            serde_json::json!({
+                "id": "cli:channel:set-default", "method": "channel.set_default",
+                "params": {"workspace_id": "w1", "channel": "geral", "agent": "chief"}
+            })
+        );
+        assert_eq!(parse(&["set-default", "geral", ""])["params"]["agent"], "");
+        // No agent is a usage error, so a short command removes nothing.
+        assert!(fails(&["set-default", "geral"]));
     }
 
     #[test]

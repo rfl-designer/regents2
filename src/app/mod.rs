@@ -137,9 +137,9 @@ pub struct App {
     /// Global registry of workspace folders. Only the Regents product has
     /// folder workspaces; herdr keeps `None`.
     pub(crate) workspace_registry_path: Option<std::path::PathBuf>,
-    /// Config directory of claude, where the transcripts of thread sessions
-    /// are (Regents, ADR-0004).
-    pub(crate) claude_dir: Option<std::path::PathBuf>,
+    /// Where each agent CLI keeps the sessions of threads (Regents,
+    /// ADR-0004).
+    pub(crate) cli_homes: crate::regents::adapter::CliHomes,
     /// Tests: a command line that runs every thread CLI, with the thread
     /// command line as its arguments, so no test starts a real agent CLI.
     #[cfg(test)]
@@ -700,7 +700,7 @@ impl App {
             pending_worktree_remove_runtime_restores: HashMap::new(),
             next_api_worktree_operation_id: 1,
             workspace_registry_path: crate::regents::workspace_registry_path(),
-            claude_dir: crate::integration::claude_dir().ok(),
+            cli_homes: crate::regents::adapter::CliHomes::from_env(),
             #[cfg(test)]
             test_thread_prefix: None,
             folder_reopen_exhausted: false,

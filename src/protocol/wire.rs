@@ -958,6 +958,11 @@ pub struct ClientShellSnapshot {
     /// Optional for older servers.
     #[serde(default)]
     pub thread_popup: bool,
+    /// Regents: the running thread that the open popup shows. The pin
+    /// action of the popup sends it to `thread.pin` (#27). Absent for any
+    /// other popup and for older servers.
+    #[serde(default)]
+    pub popup_thread: Option<crate::api::schema::ThreadOpenParams>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2898,6 +2903,7 @@ mod tests {
             }],
             workspace_add_command: None,
             thread_popup: false,
+            popup_thread: None,
         }));
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =

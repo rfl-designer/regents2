@@ -1292,6 +1292,15 @@ impl App {
             Method::ThreadOpen(params) => {
                 return self.handle_thread_open(request.id, params);
             }
+            Method::ThreadGet(params) => {
+                return self.handle_thread_get(request.id, params);
+            }
+            Method::ThreadResume(params) => {
+                return self.handle_thread_resume(request.id, params);
+            }
+            Method::ThreadPin(params) => {
+                return self.handle_thread_pin(request.id, params);
+            }
             Method::ThreadAccept(params) => {
                 return self.handle_thread_decision(
                     request.id,
@@ -1309,6 +1318,21 @@ impl App {
             Method::AgentDefinitionList(params) => {
                 return self.handle_agent_definition_list(request.id, params);
             }
+            Method::AgentDefinitionCreate(params) => {
+                return self.handle_agent_definition_create(request.id, params);
+            }
+            Method::AgentDefinitionRemove(params) => {
+                return self.handle_agent_definition_remove(request.id, params);
+            }
+            Method::ThreadDirectOpen(params) => {
+                return self.handle_thread_direct_open(request.id, params);
+            }
+            Method::AgentDefinitionLibraryList(_) => {
+                return Self::handle_agent_definition_library_list(request.id);
+            }
+            Method::AgentDefinitionAddFromLibrary(params) => {
+                return self.handle_agent_definition_add_from_library(request.id, params);
+            }
             Method::ChannelOpen(params) => {
                 return self.handle_channel_open(request.id, params);
             }
@@ -1317,6 +1341,12 @@ impl App {
             }
             Method::ChannelRename(params) => {
                 return self.handle_channel_rename(request.id, params);
+            }
+            Method::ChannelSetDefault(params) => {
+                return self.handle_channel_set_default(request.id, params);
+            }
+            Method::WikiAdd(params) => {
+                return self.handle_wiki_add(request.id, params);
             }
             _ => {
                 return responses::encode_error(

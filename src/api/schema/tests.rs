@@ -1567,6 +1567,7 @@ fn thread_info_keeps_optional_fields_out_and_tolerates_newer_servers() {
         opener_thread_id: None,
         depth: 0,
         isolation: None,
+        worktree_path: None,
         state: ThreadState::Done,
         agent_status: None,
         end_reason: None,

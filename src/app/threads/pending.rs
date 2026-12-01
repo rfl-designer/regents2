@@ -12,7 +12,7 @@ use super::read_message;
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::regents::adapter;
-use crate::regents::agents::{self, AgentCli, Isolation};
+use crate::regents::agents::{self, AgentCli};
 use crate::regents::channel::{self, Message};
 use crate::regents::pending::{self, Effect, Event, Phase};
 use crate::regents::threads::{self, NewThread, PendingMention, ThreadOrigin, ThreadProgress};
@@ -287,8 +287,9 @@ fn open_pending(state_dir: &Path, thread_id: &str) -> Option<PendingMention> {
 }
 
 /// The new thread that takes `pending` after a fork or a timeout: a thread
-/// of the same agent and channel, opened by the mention. A fork is no
-/// delegation: its depth is 0. `None` when the agent is gone.
+/// of the same agent and channel, opened by the mention. Only a human
+/// mention waits (#18), so a fork opens a chain at depth 1. `None` when the
+/// agent is gone.
 fn fork_thread(state_dir: &Path, pending: &PendingMention) -> Option<NewThread> {
     let record = threads::registry(state_dir)
         .get(&pending.thread_id)
@@ -308,9 +309,8 @@ fn fork_thread(state_dir: &Path, pending: &PendingMention) -> Option<NewThread> 
         channel: record.channel,
         origin_message_id: Some(pending.message_id),
         opener_thread_id: None,
-        depth: 0,
-        // Worktree isolation is #24: every thread runs in the folder.
-        isolation: Isolation::Shared,
-        session_id: Some(adapter::new_session_id()),
+        depth: 1,
+        isolation: definition.isolation,
+        session_id: adapter::new_session_id(definition.cli),
     })
 }

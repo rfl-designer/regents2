@@ -11,6 +11,9 @@ use super::store;
 
 const CHANNELS_DIR: &str = "channels";
 const DATABASE_FILE: &str = "channel.sqlite";
+/// Configuration of a channel, in its subfolder: a rename carries it.
+pub(crate) const CONFIG_FILE: &str = "channel.toml";
+const DEFAULT_AGENT_KEY: &str = "default_agent";
 /// Author ID of the system messages.
 const SYSTEM_AUTHOR: &str = "regents";
 const SCHEMA: store::Schema = store::Schema {
@@ -296,6 +299,36 @@ impl Channel {
 
     fn database_path(&self) -> PathBuf {
         self.dir.join(DATABASE_FILE)
+    }
+
+    fn config(&self) -> toml::Table {
+        std::fs::read_to_string(self.dir.join(CONFIG_FILE))
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or_default()
+    }
+
+    /// Name of the default agent of the channel: the agent that receives the
+    /// human messages without a mention. `None` when the channel has none.
+    pub(crate) fn default_agent(&self) -> Option<String> {
+        self.config()
+            .get(DEFAULT_AGENT_KEY)
+            .and_then(toml::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Sets the default agent of the channel; `None` removes it. The other
+    /// keys of `channel.toml` stay.
+    pub(crate) fn set_default_agent(&self, agent: Option<&str>) -> Result<(), ChannelError> {
+        let mut config = self.config();
+        match agent {
+            Some(name) => config.insert(DEFAULT_AGENT_KEY.into(), name.into()),
+            None => config.remove(DEFAULT_AGENT_KEY),
+        };
+        // The file stays when the key goes: `open_or_init` then does not
+        // give `#geral` its initial default agent again.
+        std::fs::write(self.dir.join(CONFIG_FILE), config.to_string()).map_err(storage_error)
     }
 
     /// Appends a message. The first message creates the database; a post

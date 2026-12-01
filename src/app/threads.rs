@@ -4,9 +4,19 @@
 //! presentation work. The thread registry in the workspace folder records
 //! it. When the agent finishes its turn, the CLI process ends and the thread
 //! keeps its CLI session. A threaded reply to a message of a done thread
-//! resumes that session in the next turn of the same thread (#14). A new
+//! resumes that session in the next turn of the same thread (#14). After a
+//! restart, an active thread is interrupted; only `thread resume` or a
+//! threaded reply resumes it (#19). A new
 //! mention of the agent of an active thread, in its channel, waits for the
-//! decision of that thread (#17, `pending`).
+//! decision of that thread (#17, `pending`). A direct conversation (#26) is
+//! a thread that you open with an agent: its CLI runs in a visible pane of
+//! the layout and you talk to it directly. It takes no slot, posts nothing to
+//! a channel, and ends done, with its session, when its pane closes. A
+//! restart or a handoff interrupts it, and `thread resume` opens it again in a
+//! new pane of the layout. A pinned thread (#27) is a thread whose background
+//! pane moved, with its process, into the layout; it stays the same thread.
+//! A restart or a handoff interrupts it too, and its pane stays in the layout
+//! as a shell.
 
 mod pending;
 
@@ -25,11 +35,7 @@ use crate::regents::threads::{
 };
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 
-use crate::regents::{THREAD_ID_ENV_VAR, THREAD_TOKEN_ENV_VAR};
-
-/// Environment of a thread CLI: the stable workspace ID, next to
-/// `THREAD_ID_ENV_VAR`.
-const WORKSPACE_ID_ENV_VAR: &str = "REGENTS_WORKSPACE_ID";
+use crate::regents::{THREAD_ID_ENV_VAR, THREAD_TOKEN_ENV_VAR, WORKSPACE_ID_ENV_VAR};
 
 const PANE_CLOSED: &str = "its pane closed";
 /// Newest threads of each workspace in the thread index.
@@ -69,11 +75,28 @@ pub(crate) struct RunningThread {
     /// The turn that runs is the decision about a pending mention: its
     /// reply is no reply to the channel, unless the thread accepts.
     decision_turn: bool,
+    /// A direct conversation: its pane is a pane of the layout, which herdr
+    /// closes, and an idle does not end it.
+    direct: bool,
+    /// Pinned (#27): its pane moved from the background into the layout.
+    /// The thread ends as before, and its pane then closes.
+    pinned: bool,
+}
+
+impl RunningThread {
+    /// Its CLI runs in a pane of the layout, not in a background pane.
+    fn in_layout(&self) -> bool {
+        self.direct || self.pinned
+    }
 }
 
 /// The first prompt of a thread opened by `message`: the mention and the
 /// `adapter::RECENT_MESSAGES` most recent messages of the channel.
-pub(crate) fn mention_prompt(channel: &Channel, message: &Message) -> String {
+pub(crate) fn mention_prompt(
+    channel: &Channel,
+    message: &Message,
+    worktree_wiki: Option<&Path>,
+) -> String {
     let recent = match channel.read(ReadRange {
         before: Some(message.id.saturating_add(1)),
         limit: Some(adapter::RECENT_MESSAGES),
@@ -84,15 +107,17 @@ pub(crate) fn mention_prompt(channel: &Channel, message: &Message) -> String {
             vec![message.clone()]
         }
     };
-    adapter::initial_prompt(message, &recent)
+    adapter::initial_prompt(message, &recent, worktree_wiki)
 }
 
 impl App {
     /// Admits one thread for each agent that `message` mentions, except
-    /// `replied_agent`, whose thread the message answers, then drains the
-    /// queue. A thread that cannot be admitted is logged; the message stays
-    /// posted. A message posted from a thread opens none: delegation, with
-    /// its opener and depth limit, is #18.
+    /// `replied_agent`, whose thread the message answers, and the author of
+    /// the message, then drains the queue. A thread that cannot be admitted
+    /// is logged; the message stays posted. A message posted from a thread
+    /// delegates (#18): each new thread records that thread as its opener,
+    /// one level deeper. Past `max_delegation_depth` the message opens no
+    /// thread and says so in the channel.
     pub(crate) fn open_mention_threads(
         &mut self,
         ws_idx: usize,
@@ -101,19 +126,65 @@ impl App {
         agents: &[AgentDefinition],
         replied_agent: Option<&str>,
     ) {
-        if message.mentions.is_empty() || message.origin_thread_id.is_some() {
+        let author = (message.author.kind == AuthorKind::Agent).then_some(&message.author.id);
+        let mentioned: Vec<&AgentDefinition> = message
+            .mentions
+            .iter()
+            .filter(|name| replied_agent != Some(name.as_str()) && author != Some(*name))
+            .filter_map(|name| agents.iter().find(|agent| &agent.name == name))
+            .collect();
+        if mentioned.is_empty() {
             return;
         }
-        for name in &message.mentions {
-            if replied_agent == Some(name.as_str()) {
-                continue;
+        let delegation = match delegation(state_dir, message.origin_thread_id.as_deref()) {
+            Ok(delegation) => delegation,
+            Err(body) => {
+                self.post_system_message(
+                    Some(ws_idx),
+                    state_dir,
+                    &message.channel,
+                    message.origin_thread_id.as_deref(),
+                    body,
+                );
+                return;
             }
-            let Some(agent) = agents.iter().find(|agent| &agent.name == name) else {
-                continue;
-            };
-            if let Err(err) = self.admit_mention(ws_idx, state_dir, agent, message) {
+        };
+        for agent in mentioned {
+            if let Err(err) = self.admit_mention(state_dir, agent, message, delegation.clone()) {
                 tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
             }
+        }
+        self.drain_thread_queue(state_dir);
+    }
+
+    /// Admits a thread of `name`, the default agent of the channel of
+    /// `message`, a human message without a mention, then drains the queue.
+    /// A default agent that the workspace no longer has says so in the
+    /// channel.
+    pub(crate) fn open_default_agent_thread(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        message: &Message,
+        agents: &[AgentDefinition],
+        name: &str,
+    ) {
+        match agents.iter().find(|agent| agent.name == name) {
+            Some(agent) => {
+                if let Err(err) = self.admit_mention(state_dir, agent, message, (None, 1)) {
+                    tracing::warn!(agent = %agent.name, %err, "cannot admit a thread");
+                }
+            }
+            None => self.post_system_message(
+                Some(ws_idx),
+                state_dir,
+                &message.channel,
+                None,
+                format!(
+                    "o agente padrão @{name} de #{} não é um agente deste workspace",
+                    message.channel
+                ),
+            ),
         }
         self.drain_thread_queue(state_dir);
     }
@@ -121,38 +192,32 @@ impl App {
     /// The admission of a mention of `agent`: a new queued thread, the
     /// mention moves the anchor of its queued thread in the channel, or it
     /// waits for the decision of an active thread of the agent there.
+    /// `(opener, depth)` places a new thread in its delegation chain.
     fn admit_mention(
         &mut self,
-        ws_idx: usize,
         state_dir: &Path,
         agent: &AgentDefinition,
         origin: &Message,
+        (opener_thread_id, depth): (Option<String>, u32),
     ) -> Result<(), String> {
-        if !adapter::has_thread_adapter(agent.cli) {
-            let reason = format!("the {} CLI has no thread adapter yet", agent.cli.as_str());
-            self.post_system_message(
-                Some(ws_idx),
-                state_dir,
-                &origin.channel,
-                None,
-                format!("a thread de @{} não iniciou: {reason}", agent.name),
-            );
-            return Err(reason);
-        }
         let thread = NewThread {
             agent: agent.name.clone(),
             cli: agent.cli,
             origin: ThreadOrigin::Channel,
             channel: Some(origin.channel.clone()),
             origin_message_id: Some(origin.id),
-            opener_thread_id: None,
-            depth: 0,
-            // Worktree isolation is #24: every thread runs in the folder.
-            isolation: Isolation::Shared,
-            session_id: Some(adapter::new_session_id()),
+            opener_thread_id,
+            depth,
+            isolation: agent.isolation,
+            session_id: adapter::new_session_id(agent.cli),
         };
         let now = time::OffsetDateTime::now_utc();
-        let decide_by = self.mention_decision_deadline(state_dir, agent.cli, now);
+        // A delegated mention never waits for an active thread: an accept
+        // would absorb it without depth, and two agents could loop (#18).
+        let decide_by = match origin.origin_thread_id {
+            Some(_) => None,
+            None => self.mention_decision_deadline(state_dir, agent.cli, now),
+        };
         let admission = threads::registry(state_dir)
             .admit_mention(thread, decide_by, now)
             .map_err(|err| err.to_string())?;
@@ -232,8 +297,15 @@ impl App {
             promoted.channel.clone(),
             promoted.turn,
         );
-        let started = queued_turn_argv(state_dir, &queued)
-            .and_then(|argv| self.start_thread(ws_idx, state_dir, promoted, &argv));
+        let workspace_stable_id = self.workspace_stable_id(ws_idx);
+        let started = thread_cwd(
+            state_dir,
+            &self.state.worktree_directory,
+            &workspace_stable_id,
+            &promoted,
+        )
+        .and_then(|cwd| Ok((queued_turn_argv(state_dir, &cwd, &queued)?, cwd)))
+        .and_then(|(argv, cwd)| self.start_thread(ws_idx, state_dir, promoted, cwd, &argv, false));
         let registry = threads::registry(state_dir);
         let body = match started {
             Ok(_) if resumed => {
@@ -322,17 +394,18 @@ impl App {
         }
     }
 
-    /// Marks interrupted the threads of `state_dir` that take a slot but
-    /// that no pane of this process runs.
+    /// Marks interrupted the active threads of `state_dir`, direct
+    /// conversations too, that no pane of this process runs.
     fn interrupt_orphan_threads(&mut self, state_dir: &Path) {
         let registry = threads::registry(state_dir);
         let orphans: Vec<ThreadRecord> = registry
-            .slot_threads()
+            .list()
             .unwrap_or_else(|err| {
                 tracing::warn!(%err, "cannot list the active threads");
                 Vec::new()
             })
             .into_iter()
+            .filter(|record| record.state == ThreadState::Active)
             .filter(|record| self.running_thread_pane_id(state_dir, &record.id).is_none())
             .collect();
         for record in orphans {
@@ -397,33 +470,32 @@ impl App {
             .create(thread, time::OffsetDateTime::now_utc())
             .map_err(|err| err.to_string())?;
         let thread_id = thread.id.clone();
-        self.start_thread(ws_idx, state_dir, thread, argv)
+        let folder = state_dir.parent().unwrap_or(state_dir).to_path_buf();
+        self.start_thread(ws_idx, state_dir, thread, folder, argv, false)
             .inspect_err(|reason| {
                 record_state(&registry, &thread_id, ThreadState::Failed, Some(reason));
                 self.refresh_folder_threads();
             })
     }
 
-    /// Starts `argv` for the active thread `thread` in a background pane.
-    /// The error is why the CLI did not start.
+    /// Starts `argv` for the active thread `thread` in a pane that runs in
+    /// `cwd`: a background pane, or a pane of the layout for a `direct`
+    /// conversation. The error is why the CLI did not start.
     fn start_thread(
         &mut self,
         ws_idx: usize,
         state_dir: &Path,
         thread: threads::ThreadRecord,
+        cwd: PathBuf,
         argv: &[String],
+        direct: bool,
     ) -> Result<PaneId, String> {
         #[cfg(test)]
         let argv = &match &self.test_thread_prefix {
             Some(prefix) => prefix.iter().chain(argv).cloned().collect::<Vec<_>>(),
             None => argv.to_vec(),
         };
-        let folder = state_dir.parent().unwrap_or(state_dir).to_path_buf();
-        let workspace_stable_id = self.state.workspaces[ws_idx]
-            .folder
-            .as_ref()
-            .map(|binding| binding.id.clone())
-            .unwrap_or_default();
+        let workspace_stable_id = self.workspace_stable_id(ws_idx);
         let token: String = crate::regents::random_bytes(b"thread-token")
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -434,7 +506,11 @@ impl App {
             (WORKSPACE_ID_ENV_VAR.to_owned(), workspace_stable_id),
         ];
         let title = Some(format!("@{} · {}", thread.agent, thread.id));
-        let launched = self.spawn_background_pane(ws_idx, folder, argv, env, title);
+        let launched = if direct {
+            self.spawn_layout_pane(ws_idx, cwd, argv, env, title)
+        } else {
+            self.spawn_background_pane(ws_idx, cwd, argv, env, title)
+        };
         self.refresh_folder_threads();
         match launched {
             Ok((pane_id, terminal_id)) => {
@@ -453,6 +529,8 @@ impl App {
                         turn: thread.turn,
                         turn_message_id: thread.turn_message_id,
                         decision_turn: false,
+                        direct,
+                        pinned: false,
                     },
                 );
                 Ok(pane_id)
@@ -462,11 +540,12 @@ impl App {
     }
 
     /// A threaded reply: `reply`, a human post that answers a message of an
-    /// agent thread, resumes that thread when it is done. The result is the
+    /// agent thread, resumes that thread when it is done or interrupted. The result is the
     /// agent of the answered thread, which a mention in `reply` then does
     /// not open again; `None` means that `reply` is not a threaded reply and
     /// follows the normal routing. A thread that does not resume says why in
-    /// the channel. A post of a thread resumes nothing: delegation is #18.
+    /// the channel. A post of a thread resumes nothing; its mentions
+    /// delegate (#18).
     pub(crate) fn resume_replied_thread(
         &mut self,
         ws_idx: usize,
@@ -484,10 +563,11 @@ impl App {
             return None;
         }
         let thread_id = replied.origin_thread_id?;
-        let refusal = match self.resume_thread(state_dir, channel, reply, &thread_id, agents) {
-            Ok(_) => return Some(replied.author.id),
-            Err(refusal) => refusal,
-        };
+        let refusal =
+            match self.resume_thread(ws_idx, state_dir, channel, Some(reply), &thread_id, agents) {
+                Ok(_) => return Some(replied.author.id),
+                Err(refusal) => refusal,
+            };
         let (body, link) = match &refusal {
             Refusal::Running(body) | Refusal::Ended(body) => {
                 (body.clone(), Some(thread_id.as_str()))
@@ -500,14 +580,59 @@ impl App {
         matches!(refusal, Refusal::Running(_)).then_some(replied.author.id)
     }
 
-    /// The admission of the resume of the done thread `thread_id` by
-    /// `reply`: the thread enters the queue for its next turn, and the drain
+    /// `thread resume`: the explicit resume of the interrupted thread
+    /// `thread_id`. A system message in its channel says so and starts the
+    /// resumed turn; a direct conversation resumes in a new pane of the
+    /// layout. The error is `(code, message)`.
+    pub(crate) fn resume_interrupted_thread(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        thread_id: &str,
+    ) -> Result<(), (&'static str, String)> {
+        let record = threads::registry(state_dir)
+            .get(thread_id)
+            .map_err(|err| (err.code(), err.to_string()))?
+            .ok_or_else(|| {
+                (
+                    "thread_not_found",
+                    "the workspace has no such thread".to_owned(),
+                )
+            })?;
+        if record.state != ThreadState::Interrupted {
+            return Err((
+                "thread_not_interrupted",
+                format!("thread {thread_id} is not interrupted"),
+            ));
+        }
+        if record.origin == ThreadOrigin::Direct {
+            return self.resume_direct_conversation(ws_idx, state_dir, record);
+        }
+        let channel = record
+            .channel
+            .as_deref()
+            .ok_or_else(|| "the thread has no channel".to_owned())
+            .and_then(|name| channel::open(state_dir, name).map_err(|err| err.to_string()))
+            .map_err(|err| ("thread_not_resumed", err))?;
+        let agents = agents::list(state_dir);
+        self.resume_thread(ws_idx, state_dir, &channel, None, thread_id, &agents)
+            .map_err(
+                |(Refusal::Running(body) | Refusal::Ended(body) | Refusal::NoThread(body))| {
+                    ("thread_not_resumed", body)
+                },
+            )
+    }
+
+    /// The admission of the resume of the done or interrupted thread
+    /// `thread_id` by `reply`, or by a system message that says so without
+    /// one: the thread enters the queue for its next turn, and the drain
     /// starts it. The error says why it did not resume.
     fn resume_thread(
         &mut self,
+        ws_idx: usize,
         state_dir: &Path,
         channel: &Channel,
-        reply: &Message,
+        reply: Option<&Message>,
         thread_id: &str,
         agents: &[AgentDefinition],
     ) -> Result<(), Refusal> {
@@ -522,16 +647,9 @@ impl App {
         let new_thread = format!("mencione @{agent} para abrir uma thread nova");
         let ended = |body: String| Err(Refusal::Ended(body));
         match record.state {
-            ThreadState::Done => {}
+            ThreadState::Done | ThreadState::Interrupted => {}
             ThreadState::Active | ThreadState::Queued => {
                 return Err(Refusal::Running(still_running(&agent, thread_id)));
-            }
-            // shortcut: an interrupted thread resumes only by `thread resume`
-            // (#19), which adds it to the compare-and-set of `resume`.
-            ThreadState::Interrupted => {
-                return ended(format!(
-                    "a thread {thread_id} de @{agent} foi interrompida; {new_thread}"
-                ));
             }
             ThreadState::Failed => {
                 return ended(format!(
@@ -557,39 +675,7 @@ impl App {
                 "the thread belongs to #{home}; reply there"
             )));
         }
-        let Some(definition) = agents.iter().find(|definition| definition.name == agent) else {
-            return ended(format!(
-                "@{agent} não é mais um agente deste workspace; a thread {thread_id} não é retomada"
-            ));
-        };
-        if record.cli != Some(definition.cli) {
-            return Err(not_resumed(
-                "the agent CLI changed after the thread started",
-            ));
-        }
-        match record.isolation {
-            Some(Isolation::Shared) => {}
-            // shortcut: no thread runs in a worktree yet; #24 resumes one in
-            // its own worktree and refuses one whose worktree is gone.
-            Some(Isolation::Worktree) => {
-                return Err(not_resumed("worktree threads cannot resume yet"));
-            }
-            None => return Err(not_resumed("the thread isolation is unknown")),
-        }
-        if !adapter::has_thread_adapter(definition.cli) {
-            return Err(not_resumed(&format!(
-                "the {} CLI has no thread adapter yet",
-                definition.cli.as_str()
-            )));
-        }
-        let session_id = record.session_id.clone().unwrap_or_default();
-        let has_session = self
-            .claude_dir
-            .as_deref()
-            .is_some_and(|home| adapter::has_session(definition.cli, &session_id, home));
-        if !has_session {
-            return Err(not_resumed("the CLI session has no transcript"));
-        }
+        self.resumable_definition(&record, agents)?;
         // At most one queued thread per agent and channel.
         match registry.queued_thread(&agent, channel.name()) {
             Ok(Some(queued)) => {
@@ -600,11 +686,26 @@ impl App {
             Ok(None) => {}
             Err(err) => return Err(not_resumed(&err.to_string())),
         }
+        let anchor = match reply {
+            Some(reply) => reply.id,
+            None => {
+                let message = channel
+                    .post_system(
+                        format!("a thread {thread_id} de @{agent} foi retomada"),
+                        Some(thread_id.to_owned()),
+                        time::OffsetDateTime::now_utc(),
+                    )
+                    .map_err(|err| not_resumed(&err.to_string()))?;
+                let id = message.id;
+                self.announce_channel_message(ws_idx, message);
+                id
+            }
+        };
         registry
             .admit_resume(
                 thread_id,
                 record.turn,
-                reply.id,
+                anchor,
                 time::OffsetDateTime::now_utc(),
             )
             .map_err(|err| not_resumed(&err.to_string()))?
@@ -612,6 +713,223 @@ impl App {
         self.refresh_folder_threads();
         self.drain_thread_queue(state_dir);
         Ok(())
+    }
+
+    /// The definition that resumes the CLI session of `record`, a done or
+    /// interrupted thread: the error says why the session does not resume.
+    fn resumable_definition<'a>(
+        &self,
+        record: &ThreadRecord,
+        agents: &'a [AgentDefinition],
+    ) -> Result<&'a AgentDefinition, Refusal> {
+        let (thread_id, agent) = (&record.id, &record.agent);
+        let not_resumed = |reason: &str| {
+            Refusal::Ended(format!(
+                "a thread {thread_id} de @{agent} não foi retomada: {reason}"
+            ))
+        };
+        let Some(definition) = agents.iter().find(|definition| definition.name == *agent) else {
+            return Err(Refusal::Ended(format!(
+                "@{agent} não é mais um agente deste workspace; a thread {thread_id} não é retomada"
+            )));
+        };
+        if record.cli != Some(definition.cli) {
+            return Err(not_resumed(
+                "the agent CLI changed after the thread started",
+            ));
+        }
+        match record.isolation {
+            Some(Isolation::Shared) => {}
+            // The resumed turn runs in the same worktree (`thread_cwd`).
+            Some(Isolation::Worktree) => {
+                if !record.worktree.as_ref().is_some_and(|path| path.is_dir()) {
+                    return Err(not_resumed("its worktree is gone"));
+                }
+            }
+            None => return Err(not_resumed("the thread isolation is unknown")),
+        }
+        let session_id = record.session_id.as_deref().unwrap_or_default();
+        let has_session = self
+            .cli_homes
+            .get(definition.cli)
+            .is_some_and(|home| adapter::has_session(definition.cli, session_id, home));
+        if !has_session {
+            return Err(not_resumed("the CLI session has no transcript"));
+        }
+        Ok(definition)
+    }
+
+    /// `thread resume` of the interrupted direct conversation `record`: its
+    /// CLI resumes its session, with the whole definition of the agent and
+    /// a new credential, in a new focused pane of the layout. The error is
+    /// `(code, message)`.
+    fn resume_direct_conversation(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        record: ThreadRecord,
+    ) -> Result<(), (&'static str, String)> {
+        let agents = agents::list(state_dir);
+        let definition = self.resumable_definition(&record, &agents).map_err(
+            |(Refusal::Running(body) | Refusal::Ended(body) | Refusal::NoThread(body))| {
+                ("thread_not_resumed", body)
+            },
+        )?;
+        let registry = threads::registry(state_dir);
+        let thread_id = record.id.clone();
+        let session_id = record.session_id.clone().unwrap_or_default();
+        let cwd = thread_cwd(
+            state_dir,
+            &self.state.worktree_directory,
+            &self.workspace_stable_id(ws_idx),
+            &record,
+        )
+        .map_err(|reason| ("thread_not_resumed", reason))?;
+        write_agy_role(definition, &cwd).map_err(|reason| ("thread_not_resumed", reason))?;
+        let argv = adapter::resume_argv(definition, "", &session_id);
+        record_state(&registry, &thread_id, ThreadState::Active, None);
+        self.start_thread(ws_idx, state_dir, record.clone(), cwd, &argv, true)
+            .map_err(|reason| {
+                // It stays interrupted: the next `thread resume` can go.
+                record_state(
+                    &registry,
+                    &thread_id,
+                    ThreadState::Interrupted,
+                    record.end_reason.as_deref(),
+                );
+                self.refresh_folder_threads();
+                ("thread_not_resumed", reason)
+            })?;
+        Ok(())
+    }
+
+    /// Opens a direct conversation with the agent `name` (#26): a thread
+    /// outside every channel whose CLI runs, with the whole definition of the
+    /// agent and no prompt, in a new focused pane of the layout. It takes no
+    /// slot and skips the queue. The result is the thread ID; the error is
+    /// `(code, message)`.
+    pub(crate) fn open_direct_conversation(
+        &mut self,
+        ws_idx: usize,
+        state_dir: &Path,
+        name: &str,
+    ) -> Result<String, (&'static str, String)> {
+        let agents = agents::list(state_dir);
+        let definition = agents
+            .iter()
+            .find(|definition| definition.name == name)
+            .ok_or_else(|| {
+                (
+                    "agent_not_found",
+                    format!("@{name} is not an agent of the workspace"),
+                )
+            })?;
+        let registry = threads::registry(state_dir);
+        let thread = registry
+            .create(
+                NewThread {
+                    agent: definition.name.clone(),
+                    cli: definition.cli,
+                    origin: ThreadOrigin::Direct,
+                    channel: None,
+                    origin_message_id: None,
+                    opener_thread_id: None,
+                    depth: 1,
+                    isolation: definition.isolation,
+                    session_id: adapter::new_session_id(definition.cli),
+                },
+                time::OffsetDateTime::now_utc(),
+            )
+            .map_err(|err| (err.code(), err.to_string()))?;
+        let thread_id = thread.id.clone();
+        let session_id = thread.session_id.clone().unwrap_or_default();
+        let workspace_stable_id = self.workspace_stable_id(ws_idx);
+        let started = thread_cwd(
+            state_dir,
+            &self.state.worktree_directory,
+            &workspace_stable_id,
+            &thread,
+        )
+        .and_then(|cwd| {
+            write_agy_role(definition, &cwd)?;
+            let argv = adapter::launch_argv(definition, "", &session_id);
+            self.start_thread(ws_idx, state_dir, thread, cwd, &argv, true)
+        });
+        match started {
+            Ok(_) => Ok(thread_id),
+            Err(reason) => {
+                record_state(&registry, &thread_id, ThreadState::Failed, Some(&reason));
+                self.refresh_folder_threads();
+                Err((
+                    "thread_not_started",
+                    format!("the direct conversation with @{name} did not start: {reason}"),
+                ))
+            }
+        }
+    }
+
+    /// The stable ID of the folder of the workspace at `ws_idx`, from
+    /// `workspace.toml`.
+    fn workspace_stable_id(&self, ws_idx: usize) -> String {
+        self.state.workspaces[ws_idx]
+            .folder
+            .as_ref()
+            .map(|binding| binding.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Starts `argv` in a new focused pane of the layout of the workspace,
+    /// to the right of its focused pane, with agent detection.
+    fn spawn_layout_pane(
+        &mut self,
+        ws_idx: usize,
+        cwd: PathBuf,
+        argv: &[String],
+        extra_env: Vec<(String, String)>,
+        title: Option<String>,
+    ) -> std::io::Result<(PaneId, TerminalId)> {
+        let target = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.focused_pane_id())
+            .ok_or_else(|| std::io::Error::other("the workspace has no pane"))?;
+        let direction = ratatui::layout::Direction::Horizontal;
+        let (rows, cols) = self
+            .state
+            .new_pane_size(crate::ui::NewPanePlacement::Split {
+                ws_idx,
+                target,
+                direction,
+                ratio: 0.5,
+            });
+        let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
+        let host_terminal_theme = self.state.host_terminal_theme;
+        let host_terminal_appearance = self.pane_host_terminal_appearance();
+        let (tab_index, mut new_pane) = self.state.workspaces[ws_idx]
+            .split_pane_argv_command(
+                target,
+                direction,
+                rows,
+                cols,
+                Some(cwd),
+                argv,
+                extra_env,
+                scrollback_limit_bytes,
+                host_terminal_theme,
+                host_terminal_appearance,
+                true,
+                crate::pane::AgentDetection::Enabled,
+            )
+            .ok_or_else(|| std::io::Error::other("the focused pane disappeared"))??;
+        if let Some(title) = title {
+            new_pane.terminal.set_manual_label(title);
+        }
+        let (pane_id, terminal_id) = (new_pane.pane_id, new_pane.terminal.id.clone());
+        self.adopt_split_pane(ws_idx, tab_index, new_pane);
+        self.state.focus_pane_in_workspace(ws_idx, pane_id);
+        self.state.mode = crate::app::Mode::Terminal;
+        Ok((pane_id, terminal_id))
     }
 
     /// Starts `argv` in a new background pane of the workspace: a pane with
@@ -670,6 +988,7 @@ impl App {
         if self.running_threads.is_empty() {
             return;
         }
+        self.record_reported_sessions();
         for update in updates {
             let Some(thread) = self.running_threads.get_mut(&update.pane_id) else {
                 continue;
@@ -693,10 +1012,44 @@ impl App {
                         body,
                     );
                 }
+                // You go on talking to the CLI of a direct conversation.
+                ThreadStep::Done if thread.direct => {}
                 ThreadStep::Done => {
                     if !self.pending_mention_at_idle(update.pane_id) {
                         self.end_thread(update.pane_id, ThreadState::Done, None);
                     }
+                }
+            }
+        }
+    }
+
+    /// Records the session that the herdr integration of the CLI reported
+    /// from the pane of a running thread without a session ID (codex, agy),
+    /// so the thread can resume it. Only those threads are read.
+    fn record_reported_sessions(&mut self) {
+        let terminals = &self.state.terminals;
+        for thread in self.running_threads.values_mut() {
+            let (None, Some(cli)) = (&thread.session_id, thread.cli) else {
+                continue;
+            };
+            let Some(session) = terminals
+                .get(&thread.terminal_id)
+                .and_then(|terminal| terminal.persisted_agent_session.as_ref())
+                .filter(|session| {
+                    session.agent == cli.as_str()
+                        && session.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                        && adapter::is_plain_session_id(&session.session_ref.value)
+                })
+            else {
+                continue;
+            };
+            let session_id = session.session_ref.value.clone();
+            match threads::registry(&thread.state_dir)
+                .record_session(&thread.thread_id, &session_id)
+            {
+                Ok(()) => thread.session_id = Some(session_id),
+                Err(err) => {
+                    tracing::warn!(thread = %thread.thread_id, %err, "cannot record the thread session");
                 }
             }
         }
@@ -740,6 +1093,11 @@ impl App {
         let Some(thread) = self.running_threads.get(&pane_id) else {
             return false;
         };
+        if thread.direct {
+            // herdr handles the exit of a pane of the layout.
+            self.end_thread(pane_id, ThreadState::Done, None);
+            return false;
+        }
         let (state, reason) = thread.progress.state_after_exit();
         self.end_thread(pane_id, state, reason);
         // The process already exited: no other exit event follows.
@@ -747,10 +1105,15 @@ impl App {
         true
     }
 
-    /// `pane.close` on a thread pane: the thread ends as failed. False when
-    /// the pane is not a running thread.
+    /// `pane.close` on a background thread pane: the thread ends as failed.
+    /// False when the pane is not one; the pane of a direct conversation or
+    /// of a pinned thread closes as a pane of the layout.
     pub(crate) fn close_thread_pane(&mut self, pane_id: PaneId) -> bool {
-        if !self.running_threads.contains_key(&pane_id) {
+        if self
+            .running_threads
+            .get(&pane_id)
+            .is_none_or(RunningThread::in_layout)
+        {
             return false;
         }
         self.end_thread(pane_id, ThreadState::Failed, Some(PANE_CLOSED));
@@ -763,14 +1126,19 @@ impl App {
         if self.running_threads.is_empty() || terminal_ids.is_empty() {
             return;
         }
-        let ended: Vec<PaneId> = self
+        let ended: Vec<(PaneId, bool)> = self
             .running_threads
             .iter()
             .filter(|(_, thread)| terminal_ids.contains(&thread.terminal_id))
-            .map(|(&pane_id, _)| pane_id)
+            .map(|(&pane_id, thread)| (pane_id, thread.direct))
             .collect();
-        for pane_id in ended {
-            self.end_thread(pane_id, ThreadState::Failed, Some(PANE_CLOSED));
+        for (pane_id, direct) in ended {
+            // Closing its pane is how a direct conversation ends.
+            if direct {
+                self.end_thread(pane_id, ThreadState::Done, None);
+            } else {
+                self.end_thread(pane_id, ThreadState::Failed, Some(PANE_CLOSED));
+            }
         }
     }
 
@@ -789,8 +1157,68 @@ impl App {
         self.refresh_folder_threads();
     }
 
-    /// Records the final state, removes the background pane and stops its
-    /// CLI process. The CLI session stays in the registry.
+    /// Marks the threads that run in a pane of the layout interrupted before
+    /// a live handoff, which does not carry them: direct conversations (#26)
+    /// and pinned threads (#27). The result is their panes, each with true for
+    /// a pinned thread, where the caller stops the CLI so the new server shows
+    /// no CLI of an interrupted thread.
+    pub(crate) fn interrupt_layout_threads(&mut self) -> Vec<(PaneId, bool)> {
+        let panes: Vec<(PaneId, bool)> = self
+            .running_threads
+            .iter()
+            .filter(|(_, thread)| thread.in_layout())
+            .map(|(&pane_id, thread)| (pane_id, thread.pinned))
+            .collect();
+        for (pane_id, _) in &panes {
+            if let Some(thread) = self.running_threads.remove(pane_id) {
+                self.interrupt_thread(
+                    &thread.state_dir,
+                    &thread.thread_id,
+                    &thread.agent,
+                    thread.channel.as_deref(),
+                    SERVER_HANDOFF,
+                );
+            }
+        }
+        self.refresh_folder_threads();
+        panes
+    }
+
+    /// Keeps the panes of the threads that run in the layout out of the
+    /// agent restore of herdr: without the role and the credential of the
+    /// thread, a restart brings such a pane back as a shell, and `thread
+    /// resume` is the way back to the thread (#19, #26). The pane of a pinned
+    /// thread keeps its label, so the restored pane shows which thread was
+    /// pinned there (#27).
+    pub(crate) fn forget_layout_thread_clis_in_snapshot(
+        &self,
+        snapshot: &mut crate::persist::SessionSnapshot,
+    ) {
+        let panes = snapshot
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.panes);
+        for (raw, pane) in panes {
+            let Some(thread) = self
+                .running_threads
+                .get(&PaneId::from_raw(*raw))
+                .filter(|thread| thread.in_layout())
+            else {
+                continue;
+            };
+            if thread.direct {
+                pane.label = None;
+            }
+            pane.agent_session = None;
+            pane.agent_resume = None;
+            pane.launch_argv = None;
+        }
+    }
+
+    /// Records the final state, removes the background pane or the pane of
+    /// a pinned thread and stops its CLI process. The CLI session stays in
+    /// the registry.
     fn end_thread(&mut self, pane_id: PaneId, state: ThreadState, reason: Option<&str>) {
         let Some(thread) = self.running_threads.remove(&pane_id) else {
             return;
@@ -831,14 +1259,21 @@ impl App {
             );
         }
         self.refresh_folder_threads();
-        for workspace in &mut self.state.workspaces {
-            workspace.remove_background_pane(pane_id);
-        }
-        self.state.terminals.remove(&thread.terminal_id);
-        self.state.pending_agent_notifications.remove(&pane_id);
-        if self.terminal_runtimes.get(&thread.terminal_id).is_some() {
-            self.expected_thread_exits.insert(pane_id);
-            self.shutdown_terminal_runtime(thread.terminal_id);
+        // herdr closes the pane of a direct conversation, a pane of the layout.
+        // The pane of a pinned thread closes with the thread, as a background
+        // pane does; when herdr already closed it, nothing is left to do.
+        if thread.pinned {
+            self.release_thread_layout_pane(pane_id, false);
+        } else if !thread.direct {
+            for workspace in &mut self.state.workspaces {
+                workspace.remove_background_pane(pane_id);
+            }
+            self.state.terminals.remove(&thread.terminal_id);
+            self.state.pending_agent_notifications.remove(&pane_id);
+            if self.terminal_runtimes.get(&thread.terminal_id).is_some() {
+                self.expected_thread_exits.insert(pane_id);
+                self.shutdown_terminal_runtime(thread.terminal_id);
+            }
         }
         self.end_pending_mention(&thread.state_dir, &thread.thread_id);
         // The slot is free.
@@ -854,8 +1289,11 @@ impl App {
         let (Some(channel_name), Some(after)) = (&thread.channel, thread.turn_message_id) else {
             return;
         };
-        let transcript_reply = match (thread.cli, &thread.session_id, &self.claude_dir) {
-            (Some(cli), Some(session_id), Some(home)) => adapter::last_reply(cli, session_id, home),
+        let transcript_reply = match (thread.cli, &thread.session_id) {
+            (Some(cli), Some(session_id)) => self
+                .cli_homes
+                .get(cli)
+                .and_then(|home| adapter::last_reply(cli, session_id, home)),
             _ => None,
         };
         if let Some(reply) = transcript_reply
@@ -1031,6 +1469,22 @@ impl App {
         })
     }
 
+    /// The running thread that the open popup shows, for the pin action of
+    /// the popup.
+    pub(crate) fn popup_thread(&self) -> Option<crate::api::schema::ThreadOpenParams> {
+        let popup = self
+            .state
+            .popup_pane
+            .as_ref()
+            .filter(|popup| popup.thread)?;
+        let thread = self.running_threads.get(&popup.pane_id)?;
+        let (ws_idx, _) = self.find_pane(popup.pane_id)?;
+        Some(crate::api::schema::ThreadOpenParams {
+            workspace_id: Some(self.public_workspace_id(ws_idx)),
+            thread_id: thread.thread_id.clone(),
+        })
+    }
+
     /// Shows the thread `thread_id` as a popup over the layout: the pane of a
     /// running thread, or the recorded output of an ended one, read only.
     /// Closing the popup of a running thread keeps the thread.
@@ -1049,8 +1503,14 @@ impl App {
             .running_threads
             .iter()
             .find(|(_, thread)| thread.thread_id == thread_id && thread.state_dir == state_dir)
-            .map(|(&pane_id, thread)| (pane_id, thread.terminal_id.clone()));
-        if let Some((pane_id, terminal_id)) = running {
+            .map(|(&pane_id, thread)| (pane_id, thread.terminal_id.clone(), thread.in_layout()));
+        if let Some((pane_id, _, true)) = running {
+            // A direct conversation or a pinned thread is already a pane of
+            // the layout.
+            self.focus_layout_pane(pane_id);
+            return Ok(());
+        }
+        if let Some((pane_id, terminal_id, _)) = running {
             self.state.popup_pane = Some(crate::app::state::PopupPaneState {
                 pane_id,
                 terminal_id,
@@ -1085,6 +1545,90 @@ impl App {
             tracing::warn!(thread = %thread_id, %err, "cannot open the thread output popup");
             ThreadPopupError::CannotStart
         })
+    }
+}
+
+impl App {
+    /// Pins the running thread `thread_id` (#27): its background pane moves,
+    /// with its process, into the layout of its workspace, to the right of
+    /// the focused pane, and takes the focus. The popup of the thread
+    /// closes. The thread stays the same: it keeps its slot and its state,
+    /// and when it ends, its pane closes. A thread that already runs in the
+    /// layout only takes the focus. The error is `(code, message)`.
+    pub(crate) fn pin_thread(
+        &mut self,
+        state_dir: &Path,
+        thread_id: &str,
+    ) -> Result<(), (&'static str, String)> {
+        let Some((&pane_id, thread)) = self
+            .running_threads
+            .iter()
+            .find(|(_, thread)| thread.thread_id == thread_id && thread.state_dir == state_dir)
+        else {
+            return Err((
+                "thread_not_running",
+                format!("thread {thread_id} does not run; only a running thread can be pinned"),
+            ));
+        };
+        if !thread.in_layout() {
+            let (ws_idx, tab_idx) =
+                self.move_background_pane_into_layout(pane_id)
+                    .ok_or_else(|| {
+                        (
+                            "thread_not_pinned",
+                            format!("the pane of thread {thread_id} cannot move into the layout"),
+                        )
+                    })?;
+            if let Some(thread) = self.running_threads.get_mut(&pane_id) {
+                thread.pinned = true;
+            }
+            if self
+                .state
+                .popup_pane
+                .as_ref()
+                .is_some_and(|popup| popup.thread && popup.pane_id == pane_id)
+            {
+                self.close_popup_pane();
+            }
+            self.schedule_session_save();
+            self.emit_layout_updated_event(ws_idx, tab_idx);
+        }
+        self.focus_layout_pane(pane_id);
+        Ok(())
+    }
+
+    /// Moves the background pane `pane_id` into the active tab of its
+    /// workspace, to the right of the focused pane. Its terminal and its
+    /// process do not change. The result is its workspace and tab.
+    fn move_background_pane_into_layout(&mut self, pane_id: PaneId) -> Option<(usize, usize)> {
+        let (ws_idx, _) = self.find_pane(pane_id)?;
+        let workspace = &mut self.state.workspaces[ws_idx];
+        let target = workspace.focused_pane_id()?;
+        let tab_idx = workspace.find_tab_index_for_pane(target)?;
+        // Not `remove_background_pane`: the pane keeps its public ID.
+        let pane_state = workspace.background_panes.remove(&pane_id)?;
+        let moved = crate::workspace::MovedPane {
+            pane_id,
+            pane_state,
+        };
+        let direction = ratatui::layout::Direction::Horizontal;
+        match workspace.insert_moved_pane_into_tab(tab_idx, target, moved, direction, 0.5, true) {
+            Ok(_) => Some((ws_idx, tab_idx)),
+            Err(moved) => {
+                workspace.background_panes.insert(pane_id, moved.pane_state);
+                None
+            }
+        }
+    }
+
+    /// Gives the focus to the pane of the layout `pane_id`.
+    fn focus_layout_pane(&mut self, pane_id: PaneId) {
+        if let Some((ws_idx, _)) = self.find_pane(pane_id) {
+            self.state.focus_pane_in_workspace(ws_idx, pane_id);
+            self.state.mode = crate::app::Mode::Terminal;
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
     }
 }
 
@@ -1127,7 +1671,12 @@ fn still_running(agent: &str, thread_id: &str) -> String {
 /// The prompt of the resume of `thread` by `reply`: the messages after the
 /// message that started the previous turn, without the posts of the thread,
 /// at most `adapter::RECENT_MESSAGES`.
-fn resume_prompt(channel: &Channel, reply: &Message, thread: &threads::ThreadRecord) -> String {
+fn resume_prompt(
+    channel: &Channel,
+    reply: &Message,
+    thread: &threads::ThreadRecord,
+    worktree_wiki: Option<&Path>,
+) -> String {
     let previous = thread.turn_message_id.unwrap_or(0);
     let new: Vec<Message> = match channel.read(ReadRange {
         before: Some(reply.id.saturating_add(1)),
@@ -1145,7 +1694,35 @@ fn resume_prompt(channel: &Channel, reply: &Message, thread: &threads::ThreadRec
             vec![reply.clone()]
         }
     };
-    adapter::resume_prompt(reply, &new)
+    adapter::resume_prompt(reply, &new, worktree_wiki)
+}
+
+/// The opener and the depth of a thread that a mention in a post of
+/// `origin_thread_id` opens: no opener and depth 1 for a human post. The
+/// error is the system message of a chain past `max_delegation_depth`.
+fn delegation(
+    state_dir: &Path,
+    origin_thread_id: Option<&str>,
+) -> Result<(Option<String>, u32), String> {
+    let Some(opener_id) = origin_thread_id else {
+        return Ok((None, 1));
+    };
+    let root = state_dir.parent().unwrap_or(state_dir);
+    let max = crate::regents::folder::read_manifest(root)
+        .map(|manifest| manifest.max_delegation_depth)
+        .map_err(|err| format!("a menção de {opener_id} não abriu thread: {err}"))?;
+    let opener = threads::registry(state_dir)
+        .get(opener_id)
+        .map_err(|err| format!("a menção de {opener_id} não abriu thread: {err}"))?;
+    let depth = threads::delegation_depth(opener.as_ref().map(|record| record.depth), max)
+        .map_err(|depth| {
+            format!(
+                "a menção de {opener_id} não abriu thread: a cadeia de delegação chegaria à \
+                 profundidade {depth}, e o máximo deste workspace é {max} \
+                 (max_delegation_depth)"
+            )
+        })?;
+    Ok((opener.map(|record| record.id), depth))
 }
 
 /// The message `id` of `channel`.
@@ -1161,10 +1738,73 @@ fn read_message(channel: &Channel, id: u64) -> Option<Message> {
         .filter(|message| message.id == id)
 }
 
+/// Where the turn of `thread` runs: the workspace folder, or the git
+/// worktree of a worktree thread. The first turn creates the worktree, on a
+/// new branch `regents/<short workspace ID>/<agent>-<thread>` from the HEAD
+/// of the folder, under `worktrees` (the herdr worktree directory), and
+/// records it; a later turn runs in the same one.
+/// The worktree stays after the thread ends.
+fn thread_cwd(
+    state_dir: &Path,
+    worktrees: &Path,
+    workspace_id: &str,
+    thread: &ThreadRecord,
+) -> Result<PathBuf, String> {
+    let folder = state_dir.parent().unwrap_or(state_dir);
+    if thread.isolation != Some(Isolation::Worktree) {
+        return Ok(folder.to_path_buf());
+    }
+    if let Some(worktree) = &thread.worktree {
+        return if worktree.is_dir() {
+            Ok(worktree.clone())
+        } else {
+            Err(format!("its worktree {} is gone", worktree.display()))
+        };
+    }
+    let repo = crate::workspace::git_space_metadata(folder).ok_or(
+        "the agent runs in a git worktree, and the workspace folder is not a git repository",
+    )?;
+    // The workspace ID keeps apart repositories with the same name, and
+    // workspaces in subfolders of one repository, whose thread IDs repeat.
+    let short_id = workspace_id.get(..8).unwrap_or(workspace_id);
+    let branch = format!("regents/{short_id}/{}-{}", thread.agent, thread.id);
+    let space = format!("{}-{short_id}", repo.repo_name);
+    let checkout = crate::worktree::default_checkout_path(worktrees, &space, &branch);
+    if let Some(parent) = checkout.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    // shortcut: git runs on the server loop; move it to a worker, as
+    // `worktree.create` does, when a large checkout stalls the server.
+    // Always a new branch: an existing one holds the work of another thread.
+    let add = crate::worktree::build_worktree_add_new_branch_command(
+        &repo.repo_root,
+        &checkout,
+        &branch,
+        "HEAD",
+        false,
+    );
+    crate::worktree::run_worktree_command(&add)
+        .map_err(|err| format!("cannot create its git worktree: {err}"))?;
+    // A workspace in a subfolder of the repository runs in that subfolder.
+    let cwd = match folder.strip_prefix(&repo.repo_root) {
+        Ok(subfolder) if !subfolder.as_os_str().is_empty() => checkout.join(subfolder),
+        _ => checkout,
+    };
+    threads::registry(state_dir)
+        .set_worktree(&thread.id, &cwd)
+        .map_err(|err| err.to_string())?;
+    Ok(cwd)
+}
+
 /// The command line of the turn of `queued`, a thread as it left the
-/// queue: its prompt is made again from its anchor. A thread that ran
-/// before resumes its CLI session.
-fn queued_turn_argv(state_dir: &Path, queued: &ThreadRecord) -> Result<Vec<String>, String> {
+/// queue, in `cwd`: its prompt is made again from its anchor. A thread that
+/// ran before resumes its CLI session.
+fn queued_turn_argv(
+    state_dir: &Path,
+    cwd: &Path,
+    queued: &ThreadRecord,
+) -> Result<Vec<String>, String> {
     let (Some(channel_name), Some(anchor_id)) = (&queued.channel, queued.queued_message_id) else {
         return Err("the queued thread has no channel message".to_owned());
     };
@@ -1176,19 +1816,31 @@ fn queued_turn_argv(state_dir: &Path, queued: &ThreadRecord) -> Result<Vec<Strin
         .iter()
         .find(|definition| definition.name == queued.agent)
         .ok_or_else(|| format!("@{} is no longer an agent of the workspace", queued.agent))?;
+    write_agy_role(definition, cwd)?;
     let session_id = queued.session_id.clone().unwrap_or_default();
-    let argv = if queued.turn_message_id.is_some() {
-        let prompt = resume_prompt(&channel, &anchor, queued);
+    // Outside the folder (a git worktree), the relative wiki path is wrong.
+    let wiki_index = state_dir.join("wiki").join("index.md");
+    let worktree_wiki = (Some(cwd) != state_dir.parent()).then_some(wiki_index.as_path());
+    Ok(if queued.turn_message_id.is_some() {
+        let prompt = resume_prompt(&channel, &anchor, queued, worktree_wiki);
         adapter::resume_argv(definition, &prompt, &session_id)
     } else {
-        adapter::launch_argv(definition, &mention_prompt(&channel, &anchor), &session_id)
-    };
-    argv.ok_or_else(|| {
-        format!(
-            "the {} CLI has no thread adapter yet",
-            definition.cli.as_str()
-        )
+        let prompt = mention_prompt(&channel, &anchor, worktree_wiki);
+        adapter::launch_argv(definition, &prompt, &session_id)
     })
+}
+
+/// Writes the custom agent that gives an agy thread its role in `cwd`: agy
+/// reads its agents in the folder where it runs.
+fn write_agy_role(definition: &AgentDefinition, cwd: &Path) -> Result<(), String> {
+    let Some((file, text)) = adapter::agy_role_file(definition) else {
+        return Ok(());
+    };
+    let path = cwd.join(file);
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, text))
+        .map_err(|err| format!("cannot write the agy agent {}: {err}", path.display()))
 }
 
 fn record_state(
@@ -1231,8 +1883,9 @@ impl App {
                 channel: Some("geral".into()),
                 origin_message_id: Some(1),
                 opener_thread_id: None,
-                depth: 0,
+                depth: 1,
                 isolation: Some(crate::regents::agents::Isolation::Shared),
+                worktree: None,
                 state: ThreadState::Active,
                 end_reason: None,
                 session_id: None,
@@ -1258,6 +1911,8 @@ impl App {
                     turn: 0,
                     turn_message_id: Some(1),
                     decision_turn: false,
+                    direct: false,
+                    pinned: false,
                 },
             );
         }
@@ -1296,7 +1951,11 @@ mod tests {
                 super::super::api::test_support::exiting_test_command().into();
             app.state.shell_mode = crate::config::ShellModeConfig::NonLogin;
             app.workspace_registry_path = Some(base.0.join("config").join("workspaces.toml"));
-            app.claude_dir = Some(base.0.join("claude"));
+            app.cli_homes = adapter::CliHomes {
+                claude: Some(base.0.join("claude")),
+                codex: Some(base.0.join("codex")),
+                agy: Some(base.0.join("agy")),
+            };
             // The thread command line becomes the arguments of a long sleep.
             app.test_thread_prefix = Some(
                 ["sh", "-c", "sleep 30", "fake-cli"]
@@ -1380,6 +2039,9 @@ mod tests {
                 json!({"path": path.display().to_string(), "focus": true}),
             );
             assert_eq!(added["result"]["type"], "workspace_added", "{added}");
+            // These tests open threads by mention: without a default agent,
+            // their messages without a mention open none (#20).
+            std::fs::write(path.join(".regents/channels/geral/channel.toml"), "").unwrap();
             let index = self.app.state.active.unwrap();
             (index, path.join(".regents"))
         }
@@ -1398,7 +2060,7 @@ mod tests {
                         channel: Some("geral".into()),
                         origin_message_id: Some(1),
                         opener_thread_id: None,
-                        depth: 0,
+                        depth: 1,
                         isolation: Isolation::Shared,
                         session_id: Some("sid".into()),
                     },
@@ -1773,6 +2435,436 @@ contains = ["FAKE-WORKING"]
         );
     }
 
+    // Spec #1 (#19 with #26): a direct conversation that the old server ran
+    // is interrupted too, and says nothing in a channel.
+    #[tokio::test]
+    async fn a_new_server_interrupts_an_orphan_direct_conversation() {
+        let mut old = Fixture::new("direct-restart-old");
+        let (_, state_dir, _) = old.channel_workspace();
+        threads::registry(&state_dir)
+            .create(
+                NewThread {
+                    agent: "chief".into(),
+                    cli: AgentCli::Claude,
+                    origin: ThreadOrigin::Direct,
+                    channel: None,
+                    origin_message_id: None,
+                    opener_thread_id: None,
+                    depth: 1,
+                    isolation: Isolation::Shared,
+                    session_id: None,
+                },
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        shutdown_test_runtimes(&mut old.app);
+        let folder = state_dir.parent().unwrap().to_path_buf();
+
+        let mut new = Fixture::new("direct-restart-new");
+        let added = new.request(
+            "workspace.add",
+            json!({"path": folder.display().to_string(), "focus": true}),
+        );
+
+        assert_eq!(added["result"]["type"], "workspace_added", "{added}");
+        assert_eq!(
+            Fixture::records(&state_dir)[0].state,
+            ThreadState::Interrupted
+        );
+        assert_eq!(Fixture::system_bodies(&state_dir), Vec::<String>::new());
+    }
+
+    // review 26-r1 (restore): the session file keeps the pane of a direct
+    // conversation without an agent session to resume, so a restart brings
+    // it back as a shell, not as a CLI without the role and the credential.
+    #[tokio::test]
+    async fn the_session_file_does_not_resume_the_cli_of_a_direct_conversation() {
+        let mut fixture = Fixture::new("direct-session-file");
+        let (_, _, workspace_id) = fixture.channel_workspace();
+        let opened = fixture.request(
+            "thread.direct.open",
+            json!({"workspace_id": workspace_id, "name": "chief"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        let pane_id = fixture.running_pane("t1");
+        let terminal_id = fixture.app.running_threads[&pane_id].terminal_id.clone();
+        // What the claude integration of herdr reports for the pane.
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sid").unwrap(),
+        };
+        let terminals = &mut fixture.app.state.terminals;
+        terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(session);
+
+        let super::super::session::SessionSaveJob::Save { snapshot, .. } =
+            fixture.app.capture_session_save_job()
+        else {
+            panic!("the session has workspaces");
+        };
+
+        let saved = snapshot
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .find_map(|tab| tab.panes.get(&pane_id.raw()))
+            .expect("the pane stays in the layout");
+        assert!(saved.agent_session.is_none(), "{:?}", saved.agent_session);
+        assert!(saved.agent_resume.is_none());
+        assert!(saved.launch_argv.is_none());
+        assert_eq!(saved.label, None);
+    }
+
+    // review 26-r1 (live handoff): before a handoff, a direct conversation
+    // becomes interrupted and its pane closes, so the new server shows no CLI
+    // of an interrupted thread. The handoff itself needs the `live_handoff`
+    // test binary; this test covers the step that it calls.
+    #[tokio::test]
+    async fn a_handoff_closes_the_pane_of_an_interrupted_direct_conversation() {
+        let mut fixture = Fixture::new("direct-handoff");
+        let (_, state_dir, workspace_id) = fixture.channel_workspace();
+        let opened = fixture.request(
+            "thread.direct.open",
+            json!({"workspace_id": workspace_id, "name": "chief"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        let pane_id = fixture.running_pane("t1");
+
+        fixture.app.release_layout_threads_for_handoff();
+
+        let record = &Fixture::records(&state_dir)[0];
+        assert_eq!(record.state, ThreadState::Interrupted);
+        assert_eq!(record.end_reason.as_deref(), Some(SERVER_HANDOFF));
+        assert!(fixture.app.find_pane(pane_id).is_none(), "the pane is open");
+        assert!(fixture.app.running_threads.is_empty());
+        assert_eq!(Fixture::system_bodies(&state_dir), Vec::<String>::new());
+    }
+
+    // review 26-r2a: when the pane of the direct conversation is the last
+    // pane of its workspace, the handoff keeps the workspace and the pane
+    // and stops only the CLI. Also when closing the workspace would ask for
+    // a confirmation (a worktree group with `confirm_close`).
+    #[tokio::test]
+    async fn a_handoff_keeps_the_workspace_of_a_direct_conversation_in_its_last_pane() {
+        for confirm_close in [false, true] {
+            let mut fixture = Fixture::new("direct-handoff-last-pane");
+            let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+            let opened = fixture.request(
+                "thread.direct.open",
+                json!({"workspace_id": workspace_id, "name": "chief"}),
+            );
+            assert!(opened.get("error").is_none(), "{opened}");
+            let pane_id = fixture.running_pane("t1");
+            let original = fixture.app.state.workspaces[ws_idx].tabs[0]
+                .layout
+                .pane_ids()
+                .into_iter()
+                .find(|id| *id != pane_id)
+                .unwrap();
+            let original = fixture.public_pane_id(original);
+            let closed = fixture.request("pane.close", json!({"pane_id": original}));
+            assert!(closed.get("error").is_none(), "{closed}");
+            if confirm_close {
+                let (linked_idx, _) = fixture.workspace("linked");
+                let space = |checkout: &str, is_linked_worktree| {
+                    Some(crate::workspace::WorktreeSpaceMembership {
+                        key: "repo-key".into(),
+                        label: "projeto".into(),
+                        repo_root: "/repo/projeto".into(),
+                        checkout_path: checkout.into(),
+                        is_linked_worktree,
+                    })
+                };
+                let workspaces = &mut fixture.app.state.workspaces;
+                workspaces[ws_idx].worktree_space = space("/repo/projeto", false);
+                workspaces[linked_idx].worktree_space = space("/repo/linked", true);
+                fixture.app.state.confirm_close = true;
+                assert!(fixture
+                    .app
+                    .state
+                    .confirm_implicit_worktree_group_close(ws_idx));
+            }
+            let workspaces = fixture.app.state.workspaces.len();
+            let terminal_id = fixture
+                .app
+                .find_pane(pane_id)
+                .unwrap()
+                .1
+                .attached_terminal_id
+                .clone();
+            let cli_pid = fixture
+                .app
+                .terminal_runtimes
+                .get(&terminal_id)
+                .unwrap()
+                .child_pid();
+
+            fixture.app.release_layout_threads_for_handoff();
+
+            let record = &Fixture::records(&state_dir)[0];
+            assert_eq!(record.state, ThreadState::Interrupted);
+            assert_eq!(record.end_reason.as_deref(), Some(SERVER_HANDOFF));
+            assert_eq!(
+                fixture.app.state.workspaces.len(),
+                workspaces,
+                "{confirm_close}"
+            );
+            assert!(fixture.app.find_pane(pane_id).is_some(), "{confirm_close}");
+            let shell_pid = fixture
+                .app
+                .terminal_runtimes
+                .get(&terminal_id)
+                .unwrap()
+                .child_pid();
+            assert_ne!(shell_pid, cli_pid, "the CLI still runs in the pane");
+            assert!(fixture.app.running_threads.is_empty());
+            fixture.app.state.assert_invariants_for_test();
+        }
+    }
+
+    impl Fixture {
+        /// `thread.pin` of `t1`.
+        fn pin(&mut self, workspace_id: &str) -> Value {
+            self.request(
+                "thread.pin",
+                json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+            )
+        }
+
+        /// The pane of the layout of the workspace at `ws_idx` other than
+        /// `pane_id` closes, so `pane_id` is its last pane.
+        fn close_other_panes(&mut self, ws_idx: usize, pane_id: PaneId) {
+            let others: Vec<PaneId> = self.app.state.workspaces[ws_idx].tabs[0]
+                .layout
+                .pane_ids()
+                .into_iter()
+                .filter(|id| *id != pane_id)
+                .collect();
+            for other in others {
+                let other = self.public_pane_id(other);
+                let closed = self.request("pane.close", json!({"pane_id": other}));
+                assert!(closed.get("error").is_none(), "{closed}");
+            }
+        }
+
+        fn child_pid(&self, pane_id: PaneId) -> Option<u32> {
+            let (_, pane) = self.app.find_pane(pane_id)?;
+            self.app
+                .terminal_runtimes
+                .get(&pane.attached_terminal_id)?
+                .child_pid()
+        }
+    }
+
+    // critério 27.1: the pin moves the background pane, with its terminal,
+    // its public ID and its process, into the layout, focuses it and closes
+    // the popup of the thread.
+    #[tokio::test]
+    async fn the_pin_moves_the_thread_pane_into_the_layout_and_closes_its_popup() {
+        let mut fixture = Fixture::new("pin");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let terminal_id = fixture.app.running_threads[&pane_id].terminal_id.clone();
+        let public_pane_id = fixture.public_pane_id(pane_id);
+        let pid = fixture.child_pid(pane_id);
+        let opened = fixture.request(
+            "thread.open",
+            json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        let popup_thread = fixture.app.popup_thread().map(|thread| thread.thread_id);
+        assert_eq!(popup_thread.as_deref(), Some("t1"));
+
+        let pinned = fixture.pin(&workspace_id);
+
+        assert_eq!(pinned["result"]["thread"]["state"], "active", "{pinned}");
+        assert_eq!(
+            pinned["result"]["thread"]["pane_id"],
+            public_pane_id.as_str()
+        );
+        let workspace = &fixture.app.state.workspaces[ws_idx];
+        assert!(workspace.find_tab_index_for_pane(pane_id).is_some());
+        assert!(!workspace.is_background_pane(pane_id));
+        assert_eq!(workspace.focused_pane_id(), Some(pane_id));
+        assert_eq!(workspace.terminal_id(pane_id), Some(&terminal_id));
+        assert_eq!(fixture.public_pane_id(pane_id), public_pane_id);
+        assert!(pid.is_some());
+        assert_eq!(fixture.child_pid(pane_id), pid, "the CLI started again");
+        assert!(fixture.app.state.popup_pane.is_none(), "the popup is open");
+        assert!(fixture.app.popup_thread().is_none());
+        fixture.app.state.assert_invariants_for_test();
+
+        // A pinned thread opens as its pane of the layout, and a second pin
+        // changes nothing.
+        let again = fixture.pin(&workspace_id);
+        assert!(again.get("error").is_none(), "{again}");
+        let opened = fixture.request(
+            "thread.open",
+            json!({"workspace_id": workspace_id, "thread_id": "t1"}),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+        assert!(fixture.app.state.popup_pane.is_none());
+        assert_eq!(fixture.child_pid(pane_id), pid);
+        fixture.app.state.assert_invariants_for_test();
+    }
+
+    // critério 27.2: a pinned thread is the same thread: an idle still ends
+    // it done, and then its pane leaves the layout. When that pane is the
+    // last one of its workspace, it stays as a shell and the workspace stays.
+    #[tokio::test]
+    async fn a_pinned_thread_ends_as_before_and_its_pane_closes() {
+        for last_pane in [false, true] {
+            let mut fixture = Fixture::new("pin-end");
+            let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+            let pane_id = fixture.thread(ws_idx, &state_dir);
+            let pinned = fixture.pin(&workspace_id);
+            assert!(pinned.get("error").is_none(), "{pinned}");
+            if last_pane {
+                fixture.close_other_panes(ws_idx, pane_id);
+            }
+            let cli_pid = fixture.child_pid(pane_id);
+            let workspaces = fixture.app.state.workspaces.len();
+
+            fixture.finish_turn(pane_id);
+
+            assert_eq!(Fixture::records(&state_dir)[0].state, ThreadState::Done);
+            assert_eq!(fixture.app.state.workspaces.len(), workspaces);
+            assert_eq!(fixture.app.find_pane(pane_id).is_some(), last_pane);
+            if last_pane {
+                assert_ne!(fixture.child_pid(pane_id), cli_pid, "the CLI still runs");
+            }
+            fixture.app.state.assert_invariants_for_test();
+        }
+    }
+
+    // review 27 (fechar e sair): closing the pane of a pinned thread ends it
+    // failed, as for a background pane, and the exit of its CLI ends it with
+    // the state of the exit. Each time, its pane leaves the layout once.
+    #[tokio::test]
+    async fn closing_or_exiting_a_pinned_thread_ends_it_and_removes_its_pane() {
+        for exit in [false, true] {
+            let mut fixture = Fixture::new("pin-close");
+            let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+            let pane_id = fixture.thread(ws_idx, &state_dir);
+            let pinned = fixture.pin(&workspace_id);
+            assert!(pinned.get("error").is_none(), "{pinned}");
+            let panes = fixture.app.state.workspaces[ws_idx].tabs[0]
+                .layout
+                .pane_count();
+
+            if exit {
+                fixture.exit(pane_id);
+            } else {
+                let public_pane_id = fixture.public_pane_id(pane_id);
+                let closed = fixture.request("pane.close", json!({"pane_id": public_pane_id}));
+                assert!(closed.get("error").is_none(), "{closed}");
+            }
+
+            let record = &Fixture::records(&state_dir)[0];
+            assert_eq!(record.state, ThreadState::Failed, "{exit}");
+            let reason = if exit {
+                "the agent CLI exited before it did any work"
+            } else {
+                PANE_CLOSED
+            };
+            assert_eq!(record.end_reason.as_deref(), Some(reason));
+            assert!(fixture.app.find_pane(pane_id).is_none(), "{exit}");
+            let layout = &fixture.app.state.workspaces[ws_idx].tabs[0].layout;
+            assert_eq!(layout.pane_count(), panes - 1, "{exit}");
+            assert!(fixture.app.running_threads.is_empty());
+            fixture.app.state.assert_invariants_for_test();
+        }
+    }
+
+    // critério 27.3: the session file keeps the pane of a pinned thread in
+    // the layout with its label, without the CLI: a restart brings it back
+    // as a shell, and the thread is interrupted (#19).
+    #[tokio::test]
+    async fn the_session_file_keeps_a_pinned_thread_pane_without_its_cli() {
+        let mut fixture = Fixture::new("pin-session-file");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let pinned = fixture.pin(&workspace_id);
+        assert!(pinned.get("error").is_none(), "{pinned}");
+        let terminal_id = fixture.app.running_threads[&pane_id].terminal_id.clone();
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sid").unwrap(),
+        };
+        let terminals = &mut fixture.app.state.terminals;
+        terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(session);
+
+        let super::super::session::SessionSaveJob::Save { snapshot, .. } =
+            fixture.app.capture_session_save_job()
+        else {
+            panic!("the session has workspaces");
+        };
+
+        let saved = snapshot
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .find_map(|tab| tab.panes.get(&pane_id.raw()))
+            .expect("the pane is in the layout");
+        assert_eq!(saved.label.as_deref(), Some("@chief · t1"));
+        assert!(saved.agent_session.is_none(), "{:?}", saved.agent_session);
+        assert!(saved.agent_resume.is_none());
+        assert!(saved.launch_argv.is_none());
+    }
+
+    // critério 27.3 (handoff): before a live handoff, a pinned thread becomes
+    // interrupted, says so in its channel, and its pane stays in the layout as
+    // a shell with its label, so the new server shows no CLI of an
+    // interrupted thread.
+    #[tokio::test]
+    async fn a_handoff_keeps_the_pane_of_an_interrupted_pinned_thread_as_a_shell() {
+        let mut fixture = Fixture::new("pin-handoff");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        let pinned = fixture.pin(&workspace_id);
+        assert!(pinned.get("error").is_none(), "{pinned}");
+        let cli_pid = fixture.child_pid(pane_id);
+
+        fixture.app.release_layout_threads_for_handoff();
+
+        let record = &Fixture::records(&state_dir)[0];
+        assert_eq!(record.state, ThreadState::Interrupted);
+        assert_eq!(record.end_reason.as_deref(), Some(SERVER_HANDOFF));
+        assert_eq!(
+            Fixture::system_bodies(&state_dir),
+            [format!(
+                "a thread de @chief foi interrompida: {SERVER_HANDOFF}"
+            )]
+        );
+        let (_, pane) = fixture.app.find_pane(pane_id).expect("the pane closed");
+        let terminal = &fixture.app.state.terminals[&pane.attached_terminal_id];
+        assert_eq!(terminal.manual_label.as_deref(), Some("@chief · t1"));
+        assert!(fixture.child_pid(pane_id).is_some());
+        assert_ne!(fixture.child_pid(pane_id), cli_pid, "the CLI still runs");
+        assert!(fixture.app.running_threads.is_empty());
+        fixture.app.state.assert_invariants_for_test();
+    }
+
+    #[tokio::test]
+    async fn only_a_running_thread_can_be_pinned() {
+        let mut fixture = Fixture::new("pin-not-running");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        fixture.finish_turn(pane_id);
+
+        let refused = fixture.pin(&workspace_id);
+
+        assert_eq!(refused["error"]["code"], "thread_not_running", "{refused}");
+        fixture.app.state.assert_invariants_for_test();
+    }
+
     #[tokio::test]
     async fn a_cli_that_cannot_start_fails_with_a_system_message() {
         let mut fixture = Fixture::new("spawn-fails");
@@ -1841,31 +2933,6 @@ contains = ["FAKE-WORKING"]
                 .map(String::as_str),
             Some("@ninguem não é um agente deste workspace")
         );
-    }
-
-    #[tokio::test]
-    async fn a_mention_of_an_agent_without_a_thread_adapter_posts_a_system_message() {
-        let mut fixture = Fixture::new("no-adapter");
-        let (_, state_dir, workspace_id) = fixture.channel_workspace();
-        std::fs::write(
-            state_dir.join("agents").join("coder.md"),
-            "+++\nname = \"coder\"\ncli = \"codex\"\n+++\n",
-        )
-        .unwrap();
-
-        let posted = fixture.request(
-            "channel.post",
-            json!({"workspace_id": workspace_id, "channel": "geral", "body": "@coder faça"}),
-        );
-
-        assert!(posted.get("error").is_none(), "{posted}");
-        assert_eq!(
-            Fixture::system_bodies(&state_dir),
-            ["a thread de @coder não iniciou: the codex CLI has no thread adapter yet"]
-        );
-        assert!(Fixture::records(&state_dir).is_empty());
-        assert!(fixture.app.running_threads.is_empty());
-        fixture.app.state.assert_invariants_for_test();
     }
 
     #[tokio::test]
@@ -2091,6 +3158,31 @@ contains = ["FAKE-WORKING"]
         assert_eq!(messages.len(), 2, "{messages:?}");
         assert_eq!(messages[1].body, "postei");
         assert!(!messages[1].captured);
+    }
+
+    // #20: only a human message without a mention goes to the default
+    // agent; the post of an agent there would loop back to itself.
+    #[tokio::test]
+    async fn an_agent_post_without_a_mention_does_not_reach_the_default_agent() {
+        let mut fixture = Fixture::new("default-agent-agent-post");
+        let (ws_idx, state_dir, workspace_id) = fixture.channel_workspace();
+        let pane_id = fixture.thread(ws_idx, &state_dir);
+        std::fs::write(
+            state_dir.join("channels/geral/channel.toml"),
+            "default_agent = \"chief\"\n",
+        )
+        .unwrap();
+        let token = fixture.app.running_threads[&pane_id].token.clone();
+
+        let posted = fixture.thread_post(&workspace_id, &token);
+
+        assert!(posted.get("error").is_none(), "{posted}");
+        assert_eq!(Fixture::records(&state_dir).len(), 1);
+        assert!(threads::registry(&state_dir)
+            .latest_pending_mention("t1")
+            .unwrap()
+            .is_none());
+        assert_eq!(fixture.app.running_threads.len(), 1);
     }
 
     #[tokio::test]
@@ -2636,7 +3728,8 @@ contains = ["FAKE-WORKING"]
         );
     }
 
-    // Table: Queued, Interrupted, Failed and Unknown.
+    // Table: Queued, Failed and Unknown. Since #19 a reply resumes an
+    // interrupted thread (critério 19.5).
     #[tokio::test]
     async fn a_reply_to_a_thread_that_is_not_done_does_not_resume_it() {
         let new_thread = "mencione @chief para abrir uma thread nova";
@@ -2644,10 +3737,6 @@ contains = ["FAKE-WORKING"]
             (
                 "queued",
                 "@chief ainda está na thread t1; a resposta fica no canal".to_owned(),
-            ),
-            (
-                "interrupted",
-                format!("a thread t1 de @chief foi interrompida; {new_thread}"),
             ),
             (
                 "failed",
@@ -2695,9 +3784,10 @@ contains = ["FAKE-WORKING"]
         }
     }
 
+    // #22: a codex thread resumes only a session with a rollout.
     #[tokio::test]
-    async fn a_reply_to_a_thread_of_a_cli_without_an_adapter_says_so() {
-        let mut fixture = Fixture::new("reply-no-adapter");
+    async fn a_reply_to_a_codex_thread_without_its_rollout_says_so() {
+        let mut fixture = Fixture::new("reply-codex-no-rollout");
         let (_, state_dir, workspace_id) = fixture.done_thread();
         Fixture::sql(&state_dir, "UPDATE threads SET cli = 'codex'");
         Fixture::agent_file(&state_dir, "name = \"chief\"\ncli = \"codex\"");
@@ -2707,7 +3797,7 @@ contains = ["FAKE-WORKING"]
         assert_refused(
             &fixture,
             &state_dir,
-            "a thread t1 de @chief não foi retomada: the codex CLI has no thread adapter yet",
+            "a thread t1 de @chief não foi retomada: the CLI session has no transcript",
         );
     }
 
@@ -2732,11 +3822,12 @@ contains = ["FAKE-WORKING"]
         }
     }
 
-    // Table: a worktree thread (#24), or one of an unknown isolation.
+    // Table: a worktree thread without its worktree (#24), or one of an
+    // unknown isolation.
     #[tokio::test]
-    async fn a_reply_to_a_worktree_thread_does_not_resume_it_yet() {
+    async fn a_reply_to_a_thread_without_its_worktree_does_not_resume_it() {
         let cases = [
-            ("'worktree'", "worktree threads cannot resume yet"),
+            ("'worktree'", "its worktree is gone"),
             ("NULL", "the thread isolation is unknown"),
         ];
         for (index, (isolation, reason)) in cases.into_iter().enumerate() {
@@ -3734,7 +4825,7 @@ contains = ["FAKE-WORKING"]
         let mention = post("@chief olá".into());
         post("depois da menção".into());
 
-        let prompt = mention_prompt(&channel, &mention);
+        let prompt = mention_prompt(&channel, &mention, None);
 
         assert_eq!(adapter::RECENT_MESSAGES, 20);
         // The mention is the newest of the 20 messages, so 19 come before it.
@@ -3904,7 +4995,7 @@ contains = ["FAKE-WORKING"]
         assert_eq!(records[1].origin_message_id, Some(second));
         assert_eq!(
             (records[1].depth, records[1].opener_thread_id.clone()),
-            (0, None)
+            (1, None)
         );
         let prompt = fixture.running_argv("t2").pop().unwrap();
         assert!(prompt.contains("@chief dois"), "{prompt}");

@@ -79,7 +79,7 @@ Thread cuja CLI executa agora, também quando ela espera uma aprovação ou deci
 _Avoid_: Thread aberta, thread viva
 
 **Menção pendente**:
-Menção a um agente que tem uma thread ativa no mesmo canal. Cada thread ativa tem no máximo uma menção pendente. O Regents entrega a menção inteira no próximo idle da thread, nunca durante uma aprovação. A thread responde `regents thread accept` (a menção começa o próximo turno da thread) ou `regents thread fork` (o Regents abre uma thread nova para a menção). Sem resposta até o prazo (`mention_decision_timeout_seconds` em `workspace.toml`), ou quando a thread termina, o Regents abre uma thread nova. Uma menção em outro canal nunca fica pendente.
+Menção a um agente que tem uma thread ativa no mesmo canal. Cada thread ativa tem no máximo uma menção pendente. O Regents entrega a menção inteira no próximo idle da thread, nunca durante uma aprovação. A thread responde `regents thread accept` (a menção começa o próximo turno da thread) ou `regents thread fork` (o Regents abre uma thread nova para a menção). Sem resposta até o prazo (`mention_decision_timeout_seconds` em `workspace.toml`), ou quando a thread termina, o Regents abre uma thread nova. Uma menção em outro canal nunca fica pendente. Uma menção feita por um agente nunca fica pendente: ela abre uma thread nova na cadeia de delegação, ou entra na fila.
 _Avoid_: Menção na fila, segunda menção
 
 **Thread interrompida**:

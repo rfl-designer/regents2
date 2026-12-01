@@ -67,6 +67,12 @@ const SCHEMA: store::Schema = store::Schema {
          );
          CREATE UNIQUE INDEX pending_mentions_one_open_per_thread
              ON pending_mentions(thread_id) WHERE phase IN ('waiting', 'delivered');",
+        // Version 5: delegation (#18). A thread that a human opened has
+        // depth 1, and before #18 a human opened every thread.
+        "UPDATE threads SET depth = 1 WHERE depth = 0;",
+        // Version 6: the git worktree of a thread with `isolation =
+        // 'worktree'` (#24), after its first start.
+        "ALTER TABLE threads ADD COLUMN worktree TEXT;",
     ],
 };
 
@@ -155,8 +161,8 @@ pub(crate) struct NewThread {
     pub(crate) origin_message_id: Option<u64>,
     /// The thread whose agent mentioned this agent; `None` when a human did.
     pub(crate) opener_thread_id: Option<String>,
-    /// Length of the delegation chain before this thread: 0 when a human
-    /// opened it.
+    /// Place of the thread in its delegation chain: 1 when a human opened
+    /// it (`delegation_depth`).
     pub(crate) depth: u32,
     pub(crate) isolation: Isolation,
     /// Session of the agent CLI, to resume the thread.
@@ -176,6 +182,8 @@ pub(crate) struct ThreadRecord {
     pub(crate) opener_thread_id: Option<String>,
     pub(crate) depth: u32,
     pub(crate) isolation: Option<Isolation>,
+    /// The git worktree where a worktree thread runs, after its first start.
+    pub(crate) worktree: Option<PathBuf>,
     pub(crate) state: ThreadState,
     /// Why the thread ended, when it did not end done.
     pub(crate) end_reason: Option<String>,
@@ -192,6 +200,19 @@ pub(crate) struct ThreadRecord {
     pub(crate) queued_message_id: Option<u64>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
+}
+
+/// Depth of the thread that a mention opens: 1 for the mention of a human,
+/// one more than `opener_depth`, the thread whose agent posted the mention.
+/// `Err` with that depth when it is more than `max`, so that agents do not
+/// delegate in a loop.
+pub(crate) fn delegation_depth(opener_depth: Option<u32>, max: u32) -> Result<u32, u32> {
+    let depth = opener_depth.map_or(1, |depth| depth.saturating_add(1));
+    if depth > max {
+        Err(depth)
+    } else {
+        Ok(depth)
+    }
 }
 
 /// What a mention did to the queue.
@@ -253,9 +274,8 @@ pub(crate) fn registry(state_dir: &Path) -> ThreadRegistry {
 }
 
 impl ThreadRegistry {
-    /// Records a new active thread outside the queue: tests only, the
-    /// server admits a channel thread with `admit_mention`.
-    #[cfg(test)]
+    /// Records a new active thread outside the queue: a direct conversation
+    /// (#26). The server admits a channel thread with `admit_mention`.
     pub(crate) fn create(
         &self,
         thread: NewThread,
@@ -293,6 +313,7 @@ impl ThreadRegistry {
             opener_thread_id: thread.opener_thread_id,
             depth: thread.depth,
             isolation: Some(thread.isolation),
+            worktree: None,
             state: ThreadState::Active,
             end_reason: None,
             session_id: thread.session_id,
@@ -490,8 +511,9 @@ impl ThreadRegistry {
 
     /// Compare-and-set of the admission of a resume: the thread `id` enters
     /// the queue for its next turn, started by the message `message_id`,
-    /// only when it is still done in the turn `turn`. `None` when another
-    /// writer changed it first.
+    /// only when it is still done or interrupted in the turn `turn`. `None`
+    /// when another writer changed it first. An interrupted thread keeps
+    /// its `end_reason` in the queue, so `undo_resume` can restore it.
     pub(crate) fn admit_resume(
         &self,
         id: &str,
@@ -504,16 +526,10 @@ impl ThreadRegistry {
         let connection = store::open_writable(&self.path, &SCHEMA)?;
         let changed = connection.execute(
             "UPDATE threads
-             SET state = 'queued', end_reason = NULL, queued_message_id = ?1, updated_at = ?2,
+             SET state = 'queued', queued_message_id = ?1, updated_at = ?2,
                  queue_seq = (SELECT coalesce(max(queue_seq), 0) + 1 FROM threads)
-             WHERE id = ?3 AND state = ?4 AND turn = ?5",
-            params![
-                sql_message_id(message_id)?,
-                now,
-                row,
-                ThreadState::Done.as_str(),
-                turn
-            ],
+             WHERE id = ?3 AND state IN ('done', 'interrupted') AND turn = ?4",
+            params![sql_message_id(message_id)?, now, row, turn],
         )?;
         drop(connection);
         if changed == 0 {
@@ -613,11 +629,6 @@ impl ThreadRegistry {
         Ok(failed)
     }
 
-    /// The threads that take a slot, oldest first.
-    pub(crate) fn slot_threads(&self) -> Result<Vec<ThreadRecord>, ThreadError> {
-        self.query(&format!("WHERE {SLOT_FILTER} ORDER BY id"), -1)
-    }
-
     /// Compare-and-set of an interruption: the thread `id` becomes
     /// interrupted with `reason` only when it is still active. False when
     /// another writer ended it first, so one interruption says so once.
@@ -645,9 +656,29 @@ impl ThreadRegistry {
         Ok(self.query(&format!("WHERE id = {row}"), 1)?.pop())
     }
 
+    /// The delegation chain of the thread `id`: the thread that a human
+    /// opened first, `id` last. Empty when there is no such thread.
+    pub(crate) fn chain(&self, id: &str) -> Result<Vec<ThreadRecord>, ThreadError> {
+        let mut chain: Vec<ThreadRecord> = Vec::new();
+        let mut next = Some(id.to_owned());
+        while let Some(id) = next {
+            // An opener is always older, but a hand-edited registry can loop.
+            if chain.iter().any(|record| record.id == id) {
+                break;
+            }
+            let Some(record) = self.get(&id)? else {
+                break;
+            };
+            next = record.opener_thread_id.clone();
+            chain.push(record);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
     /// Undoes the resume of `previous`, the thread as it was queued, whose
-    /// CLI did not start: the thread is done again in its previous turn, so
-    /// the next reply resumes it.
+    /// CLI did not start: the thread is done, or interrupted when it has an
+    /// `end_reason`, again in its previous turn, so the next resume can go.
     pub(crate) fn undo_resume(
         &self,
         previous: &ThreadRecord,
@@ -658,17 +689,34 @@ impl ThreadRegistry {
         let anchor = previous.turn_message_id.map(sql_message_id).transpose()?;
         let connection = store::open_writable(&self.path, &SCHEMA)?;
         connection.execute(
-            "UPDATE threads SET state = ?1, turn = ?2, turn_message_id = ?3, updated_at = ?4
+            "UPDATE threads SET state = ?1, turn = ?2, turn_message_id = ?3, updated_at = ?4,
+                 end_reason = ?8
              WHERE id = ?5 AND state = ?6 AND turn = ?7",
             params![
-                ThreadState::Done.as_str(),
+                match previous.end_reason {
+                    Some(_) => ThreadState::Interrupted.as_str(),
+                    None => ThreadState::Done.as_str(),
+                },
                 previous.turn,
                 anchor,
                 now,
                 row,
                 ThreadState::Active.as_str(),
                 previous.turn + 1,
+                previous.end_reason,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Records the CLI session of the thread `id` once: codex and agy pick
+    /// their own session ID after the thread starts (#22).
+    pub(crate) fn record_session(&self, id: &str, session_id: &str) -> Result<(), ThreadError> {
+        let row = parse_id(id)?;
+        let connection = store::open_writable(&self.path, &SCHEMA)?;
+        connection.execute(
+            "UPDATE threads SET session_id = ?1 WHERE id = ?2 AND session_id IS NULL",
+            params![session_id, row],
         )?;
         Ok(())
     }
@@ -692,6 +740,17 @@ impl ThreadRegistry {
         if changed == 0 {
             return Err(ThreadError(format!("thread {id} does not exist")));
         }
+        Ok(())
+    }
+
+    /// Records `path`, the git worktree where the thread `id` runs.
+    pub(crate) fn set_worktree(&self, id: &str, path: &Path) -> Result<(), ThreadError> {
+        let row = parse_id(id)?;
+        let connection = store::open_writable(&self.path, &SCHEMA)?;
+        connection.execute(
+            "UPDATE threads SET worktree = ?1 WHERE id = ?2",
+            params![path.to_string_lossy(), row],
+        )?;
         Ok(())
     }
 
@@ -731,7 +790,7 @@ impl ThreadRegistry {
         let mut statement = connection.prepare(&format!(
             "SELECT id, agent, cli, origin_kind, channel, origin_message_id, opener_thread_id,
                     depth, isolation, state, end_reason, session_id, created_at, updated_at,
-                    turn, turn_message_id, queued_message_id,
+                    turn, turn_message_id, queued_message_id, worktree,
                     CASE WHEN state = 'queued' THEN
                         (SELECT count(*) FROM threads AS ahead
                          WHERE ahead.state = 'queued' AND ahead.queue_seq <= threads.queue_seq)
@@ -766,7 +825,8 @@ impl ThreadRegistry {
                 queued_message_id: row
                     .get::<_, Option<i64>>(16)?
                     .and_then(|id| u64::try_from(id).ok()),
-                queue_position: row.get(17)?,
+                worktree: row.get::<_, Option<String>>(17)?.map(PathBuf::from),
+                queue_position: row.get(18)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -956,7 +1016,7 @@ mod tests {
             channel: Some("geral".into()),
             origin_message_id: Some(message),
             opener_thread_id: None,
-            depth: 0,
+            depth: 1,
             isolation: Isolation::Shared,
             session_id: Some(format!("session-{message}")),
         }
@@ -964,6 +1024,46 @@ mod tests {
 
     fn at(seconds: i64) -> time::OffsetDateTime {
         time::OffsetDateTime::from_unix_timestamp(1_795_802_645 + seconds).unwrap()
+    }
+
+    // critério 18.3 (núcleo): past the maximum depth a mention opens no thread.
+    #[test]
+    fn the_delegation_depth_grows_by_one_up_to_the_maximum() {
+        assert_eq!(delegation_depth(None, 3), Ok(1));
+        assert_eq!(delegation_depth(Some(1), 3), Ok(2));
+        assert_eq!(delegation_depth(Some(2), 3), Ok(3));
+        assert_eq!(delegation_depth(Some(3), 3), Err(4));
+    }
+
+    // critério 18.2 (núcleo)
+    #[test]
+    fn the_chain_of_a_thread_starts_at_the_thread_of_the_human() {
+        let folder = TempFolder::new("threads-chain");
+        let registry = registry(&folder.0);
+        registry.create(mention("chief", 1), at(0)).unwrap();
+        let delegated = |agent: &str, opener: &str, depth| NewThread {
+            opener_thread_id: Some(opener.into()),
+            depth,
+            ..mention(agent, 2)
+        };
+        registry.create(delegated("b", "t1", 2), at(0)).unwrap();
+        registry.create(delegated("c", "t2", 3), at(0)).unwrap();
+
+        let ids = |id| -> Vec<(String, u32)> {
+            registry
+                .chain(id)
+                .unwrap()
+                .into_iter()
+                .map(|record| (record.id, record.depth))
+                .collect()
+        };
+
+        assert_eq!(
+            ids("t3"),
+            [("t1".into(), 1), ("t2".into(), 2), ("t3".into(), 3)]
+        );
+        assert_eq!(ids("t1"), [("t1".into(), 1)]);
+        assert_eq!(ids("t9"), []);
     }
 
     #[test]
@@ -983,8 +1083,9 @@ mod tests {
                 channel: Some("geral".into()),
                 origin_message_id: Some(3),
                 opener_thread_id: None,
-                depth: 0,
+                depth: 1,
                 isolation: Some(Isolation::Shared),
+                worktree: None,
                 state: ThreadState::Active,
                 end_reason: None,
                 session_id: Some("session-3".into()),
@@ -1197,6 +1298,36 @@ mod tests {
         assert_eq!((undone.turn, undone.turn_message_id), (0, Some(1)));
     }
 
+    // critério 19.2: an interrupted turn resumes through the queue, and an
+    // undone resume leaves it interrupted with its reason.
+    #[test]
+    fn an_interrupted_thread_resumes_once_and_an_undo_keeps_it_interrupted() {
+        let folder = TempFolder::new("threads-resume-interrupted");
+        let registry = registry(&folder.0);
+        let created = registry.create(mention("chief", 1), at(0)).unwrap();
+        assert!(registry.interrupt(&created.id, "parou", at(1)).unwrap());
+
+        let queued = registry
+            .admit_resume(&created.id, 0, 4, at(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.state, ThreadState::Queued);
+        assert_eq!(
+            registry.admit_resume(&created.id, 0, 5, at(3)).unwrap(),
+            None
+        );
+        let (before, resumed) = registry.promote_next(1, at(4)).unwrap().unwrap();
+        assert_eq!((resumed.state, resumed.turn), (ThreadState::Active, 1));
+        assert_eq!(resumed.end_reason, None);
+        assert_eq!(resumed.session_id, created.session_id);
+
+        registry.undo_resume(&before, at(5)).unwrap();
+        let undone = registry.get(&created.id).unwrap().unwrap();
+        assert_eq!(undone.state, ThreadState::Interrupted);
+        assert_eq!(undone.end_reason.as_deref(), Some("parou"));
+        assert_eq!(undone.turn, 0);
+    }
+
     #[test]
     fn the_queue_is_fifo_under_the_limit_and_a_mention_is_absorbed_once_per_pair() {
         let folder = TempFolder::new("threads-queue");
@@ -1372,6 +1503,7 @@ mod tests {
         let listed = registry(&folder.0).list().unwrap();
 
         assert_eq!((listed[0].turn, listed[0].turn_message_id), (0, Some(3)));
+        assert_eq!(listed[0].depth, 1, "a thread of a human has depth 1 (#18)");
         assert!(registry(&folder.0)
             .admit_resume("t1", 0, 5, at(0))
             .unwrap()

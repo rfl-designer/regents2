@@ -77,6 +77,14 @@ cli_params! {
             .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
         /// Name of the new channel: a slug, for example `deploy`.
         pub channel: String => Field::new(String::new()).input(bindings::channel_name()),
+        /// The thread that runs the command, from `REGENTS_THREAD_ID`.
+        /// Absent means you. Only you and the Chief of Staff change the
+        /// structure of the workspace (#21).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_id: Option<String> => Field::new(Option::<String>::None),
+        /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_token: Option<String> => Field::new(Option::<String>::None),
     }
 }
 
@@ -92,6 +100,14 @@ cli_params! {
         pub channel: String => Field::new(String::new()).input(bindings::channel_name()),
         /// New channel name (slug).
         pub new_name: String => Field::new(String::new()).input(bindings::new_channel_name()),
+        /// The thread that runs the command, from `REGENTS_THREAD_ID`.
+        /// Absent means you. Only you and the Chief of Staff change the
+        /// structure of the workspace (#21).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_id: Option<String> => Field::new(Option::<String>::None),
+        /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_token: Option<String> => Field::new(Option::<String>::None),
     }
 }
 
@@ -145,4 +161,29 @@ pub struct ChannelMessageInfo {
     /// not post it. Absent means a post.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
+}
+
+cli_params! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct ChannelSetDefaultParams => ChannelSetDefaultProjection {
+        /// Workspace of the channel: its public ID or the stable ID from
+        /// `workspace.toml`. Absent means the active workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_id: Option<String> => Field::new(None)
+            .input(super::tabs::workspace_option("WORKSPACE_ID").order(0)),
+        /// Channel name (slug), for example `geral`.
+        pub channel: String => Field::new(String::new()).input(bindings::channel_name()),
+        /// Name of the agent that receives the human messages without a
+        /// mention. Absent or empty removes the default agent of the channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String> => Field::new(None).input(bindings::default_agent()),
+        /// The thread that runs the command, from `REGENTS_THREAD_ID`.
+        /// Absent means you. Only you and the Chief of Staff change the
+        /// structure of the workspace (#21).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_id: Option<String> => Field::new(Option::<String>::None),
+        /// Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thread_token: Option<String> => Field::new(Option::<String>::None),
+    }
 }

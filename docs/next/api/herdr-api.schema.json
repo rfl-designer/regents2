@@ -1479,6 +1479,106 @@
     },
     "request": {
       "$defs": {
+        "AgentDefinitionAddFromLibraryParams": {
+          "description": "`agent.definition.add_from_library`: a structure command (#25). It\ncopies the library agent `name` into the workspace.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the copy: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "AgentDefinitionCreateParams": {
+          "description": "`agent.definition.create`: a structure command (#21), for you or the\nChief of Staff only.",
+          "properties": {
+            "approval": {
+              "description": "`default` (default) or `auto`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cli": {
+              "description": "`claude`, `codex` or `agy`.",
+              "type": "string"
+            },
+            "isolation": {
+              "description": "`shared` (default) or `worktree`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "Absent means the default model of the CLI.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The mention target: `[a-z][a-z0-9_-]*`.",
+              "type": "string"
+            },
+            "role": {
+              "description": "The instructions of the agent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "cli"
+          ],
+          "type": "object"
+        },
         "AgentDefinitionListParams": {
           "properties": {
             "workspace_id": {
@@ -1489,6 +1589,39 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "AgentDefinitionRemoveParams": {
+          "description": "`agent.definition.remove`: a structure command (#21). The Chief of\nStaff cannot be removed.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
           "type": "object"
         },
         "AgentPromptParams": {
@@ -1964,6 +2097,20 @@
               "description": "Name of the new channel: a slug, for example `deploy`.",
               "type": "string"
             },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "workspace_id": {
               "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
               "type": [
@@ -2089,6 +2236,20 @@
               "description": "New channel name (slug).",
               "type": "string"
             },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "workspace_id": {
               "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
               "type": [
@@ -2100,6 +2261,46 @@
           "required": [
             "channel",
             "new_name"
+          ],
+          "type": "object"
+        },
+        "ChannelSetDefaultParams": {
+          "properties": {
+            "agent": {
+              "description": "Name of the agent that receives the human messages without a\nmention. Absent or empty removes the default agent of the channel.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channel": {
+              "description": "Channel name (slug), for example `geral`.",
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you. Only you and the Chief of Staff change the\nstructure of the workspace (#21).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the channel: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "channel"
           ],
           "type": "object"
         },
@@ -4828,6 +5029,25 @@
           },
           "type": "object"
         },
+        "ThreadDirectOpenParams": {
+          "description": "`thread.direct.open`: a direct conversation with the agent `name`\n(#26), a thread whose CLI runs in a visible pane of the layout. The\nresult is the thread as `thread.get` shows it.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "description": "Workspace of the agent: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "ThreadListParams": {
           "properties": {
             "workspace_id": {
@@ -4867,6 +5087,40 @@
             "bottom-right"
           ],
           "type": "string"
+        },
+        "WikiAddParams": {
+          "description": "`wiki.add`: a structure command (#21, #28). It adds a source to\n`.regents/wiki/raw/`: a copy of a file, or a pending URL.",
+          "properties": {
+            "source": {
+              "description": "An `http` or `https` URL, or the absolute path of a file that the\nserver copies.",
+              "type": "string"
+            },
+            "thread_id": {
+              "description": "The thread that runs the command, from `REGENTS_THREAD_ID`.\nAbsent means you.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread_token": {
+              "description": "Credential of `thread_id`, from `REGENTS_THREAD_TOKEN`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "description": "Workspace of the wiki: its public ID or the stable ID from\n`workspace.toml`. Absent means the active workspace.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "type": "object"
         },
         "WorkspaceAddParams": {
           "properties": {
@@ -7024,6 +7278,38 @@
         {
           "properties": {
             "method": {
+              "const": "thread.get",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "thread.resume",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "thread.accept",
               "type": "string"
             },
@@ -7045,6 +7331,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/ThreadDecisionParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "thread.direct.open",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadDirectOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "thread.pin",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ThreadOpenParams"
             }
           },
           "required": [
@@ -7109,6 +7427,102 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/ChannelRenameParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "channel.set_default",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChannelSetDefaultParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.create",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionCreateParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.remove",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionRemoveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.library.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.definition.add_from_library",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDefinitionAddFromLibraryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "wiki.add",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WikiAddParams"
             }
           },
           "required": [
@@ -11751,6 +12165,34 @@
               "type": "object"
             },
             {
+              "description": "`thread.get`: the thread and its delegation chain (#18), from the\nthread that a human opened to `thread` itself.",
+              "properties": {
+                "chain": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/ThreadInfo"
+                  },
+                  "type": "array"
+                },
+                "thread": {
+                  "$ref": "#/schemas/success_response/$defs/ThreadInfo"
+                },
+                "type": {
+                  "const": "thread_info",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "thread",
+                "chain"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "agents": {
                   "items": {
@@ -11769,6 +12211,66 @@
               "required": [
                 "type",
                 "workspace_id",
+                "agents"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "agent": {
+                  "$ref": "#/schemas/success_response/$defs/AgentDefinitionInfo"
+                },
+                "type": {
+                  "const": "agent_definition_created",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "agent"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_definition_removed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The agents of the global agent library, outside every workspace.",
+              "properties": {
+                "agents": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentDefinitionInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_definition_library_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
                 "agents"
               ],
               "type": "object"
@@ -11794,6 +12296,33 @@
               "type": "object"
             },
             {
+              "description": "A source is in the wiki: `path` is relative to `.regents/wiki/`,\nfor example `raw/notas.pdf`. `url` is present for a pending URL\nsource.",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "wiki_source_added",
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
               "description": "The channel `from` is now `channel`, with the same history.",
               "properties": {
                 "channel": {
@@ -11814,6 +12343,33 @@
                 "type",
                 "workspace_id",
                 "from",
+                "channel"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The default agent of a channel changed. `default_agent` is absent\nwhen the channel now has none.",
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "default_agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "channel_default_agent_set",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
                 "channel"
               ],
               "type": "object"
@@ -12074,7 +12630,7 @@
             },
             "depth": {
               "default": 0,
-              "description": "Length of the delegation chain before this thread: 0 when a human\nopened it.",
+              "description": "Place of the thread in its delegation chain: 1 when a human opened\nit, one more than `opener_thread_id` when its agent did. Servers\nbefore #18 report 0 for a thread that a human opened.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -12157,6 +12713,13 @@
             },
             "updated_at": {
               "type": "string"
+            },
+            "worktree_path": {
+              "description": "Git worktree where a `worktree` thread runs, after its first start.\nIt stays after the thread ends.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

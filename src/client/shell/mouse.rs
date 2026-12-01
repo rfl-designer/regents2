@@ -914,6 +914,22 @@ impl ClientShellState {
             return;
         }
         if let Some(hit) = self.hits.popup.clone() {
+            let popup_thread = self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.popup_thread.clone())
+                .filter(|_| super::contains(self.hits.popup_pin, point));
+            if let Some(thread) = popup_thread {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    // Regents (#27): the pin action moves the thread into the
+                    // layout, and the server closes the popup.
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::ThreadPin(thread),
+                        outcome,
+                    );
+                }
+                return;
+            }
             let thread_popup = self
                 .snapshot
                 .as_deref()
@@ -2176,6 +2192,24 @@ impl ClientShellState {
                         crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
                             pane_id,
                         }),
+                        outcome,
+                    );
+                    return;
+                }
+                let resume = self
+                    .hits
+                    .thread_resumes
+                    .iter()
+                    .find(|(rect, _, _)| super::contains(*rect, point))
+                    .map(|(_, workspace_id, thread_id)| (workspace_id.clone(), thread_id.clone()));
+                if let Some((workspace_id, thread_id)) = resume {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::ThreadResume(
+                            crate::api::schema::ThreadOpenParams {
+                                workspace_id: Some(workspace_id),
+                                thread_id,
+                            },
+                        ),
                         outcome,
                     );
                     return;

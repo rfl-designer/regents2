@@ -70,6 +70,7 @@ pub(super) fn snapshot() -> ClientShellSnapshot {
         commands: Vec::new(),
         workspace_add_command: None,
         thread_popup: false,
+        popup_thread: None,
     }
 }
 

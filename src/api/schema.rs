@@ -14,6 +14,7 @@ pub mod server;
 pub mod session;
 pub mod tabs;
 pub mod threads;
+pub mod wiki;
 pub mod workspaces;
 pub mod worktrees;
 
@@ -30,6 +31,7 @@ pub use server::*;
 pub use session::*;
 pub use tabs::*;
 pub use threads::*;
+pub use wiki::*;
 pub use workspaces::*;
 pub use worktrees::*;
 
@@ -158,12 +160,22 @@ operations::define_operations! {
     ChannelRead(ChannelReadParams) => "channel.read", false, false;
     ThreadList(ThreadListParams) => "thread.list", false, false;
     ThreadOpen(ThreadOpenParams) => "thread.open", true, true;
+    ThreadGet(ThreadOpenParams) => "thread.get", false, false;
+    ThreadResume(ThreadOpenParams) => "thread.resume", false, true;
     ThreadAccept(ThreadDecisionParams) => "thread.accept", false, false;
     ThreadFork(ThreadDecisionParams) => "thread.fork", false, false;
+    ThreadDirectOpen(ThreadDirectOpenParams) => "thread.direct.open", true, false;
+    ThreadPin(ThreadOpenParams) => "thread.pin", true, true;
     AgentDefinitionList(AgentDefinitionListParams) => "agent.definition.list", false, false;
     ChannelOpen(ChannelOpenParams) => "channel.open", true, true;
     ChannelCreate(ChannelCreateParams) => "channel.create", false, false;
     ChannelRename(ChannelRenameParams) => "channel.rename", false, false;
+    ChannelSetDefault(ChannelSetDefaultParams) => "channel.set_default", false, false;
+    AgentDefinitionCreate(AgentDefinitionCreateParams) => "agent.definition.create", false, false;
+    AgentDefinitionRemove(AgentDefinitionRemoveParams) => "agent.definition.remove", false, false;
+    AgentDefinitionLibraryList(EmptyParams) => "agent.definition.library.list", false, false;
+    AgentDefinitionAddFromLibrary(AgentDefinitionAddFromLibraryParams) => "agent.definition.add_from_library", false, false;
+    WikiAdd(WikiAddParams) => "wiki.add", false, false;
 }
 
 #[cfg(test)]

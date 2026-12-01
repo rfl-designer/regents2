@@ -50,6 +50,24 @@ Agent states are:
 
 Each client tracks which completions it has displayed. Viewing a completion in one client does not clear another client's Done badge. CLI/API statuses use the server's seen state, so they need not match a particular client's badge; both `idle` and `done` mean ready for input.
 
+## Chief of Staff
+
+In Regents, the Chief of Staff is the reserved agent of a workspace. Only you and the Chief of Staff can run structure commands: `regents agent create`, `regents agent remove` and `regents agent add-from-library`, `regents channel create`, `rename` and `set-default`, and `regents wiki add`. The Chief of Staff cannot be removed. When a thread of another agent runs a structure command, the server refuses it and tells the agent to ask the Chief of Staff.
+
+The server identifies a thread by the credential in its environment (`REGENTS_THREAD_ID` and `REGENTS_THREAD_TOKEN`). A command without that credential comes from you. This check prevents mistakes. It is not a security boundary: every agent runs as your user and can edit `.regents/` directly on the filesystem. Do not use it as a sandbox or as isolation between agents.
+
+## Agent library
+
+The agent library is a global collection of agents in the Regents configuration directory (`~/.config/regents/agents/`), outside every workspace. Its files have the same format as the agent files in `.regents/agents/`. `regents agent library list` lists them. `regents agent add-from-library <name>` copies an agent into the workspace. The workspace keeps a copy and never a reference: a later edit of the library does not change it. A name that the workspace already has is refused.
+
+## Direct conversation
+
+`regents agent open <name>` opens a direct conversation with an agent: its CLI runs with the whole agent definition (role, model, approval and isolation) in a new pane of the layout, and you talk to the CLI directly. The conversation is a thread in the `direct` group of the thread index. It takes no slot of `max_active_threads`, never waits in the thread queue, and writes nothing to a channel. When you close its pane or quit the CLI, the thread ends `done` and keeps its CLI session. A server restart or a live handoff stops the CLI: the thread becomes `interrupted`, its pane does not come back with the CLI, and `regents thread resume <id>` resumes the CLI session with the whole agent definition in a new pane of the layout.
+
+## Pinned thread
+
+A thread opens as a popup over the layout. The `pin` action on the border of the popup of a running thread, or `regents thread pin <id>`, moves the thread into the layout as a normal pane, to the right of the focused pane, and closes the popup. The CLI process does not restart, and the thread stays the same: the thread index shows the same ID and the same state, it keeps its slot of `max_active_threads`, and when its turn ends, the thread ends as before and its pane closes. A server restart or a live handoff stops the CLI: the thread becomes `interrupted`, and its pane comes back in the layout as a shell with the label of the thread. This shell only marks the place of the thread: it does not run the thread. `regents thread resume <id>` resumes the thread in the background, in a popup, and not in this pane. To see the thread in the layout again, pin it again.
+
 ## Session
 
 A session is a persistent Herdr server namespace. The default `herdr` command attaches to the default session.

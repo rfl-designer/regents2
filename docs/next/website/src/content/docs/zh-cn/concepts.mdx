@@ -50,6 +50,24 @@ mouse_capture = false
 
 每个客户端独立记录它已显示的完成状态。在一个客户端查看完成状态，不会清除其他客户端的 Done 标记。CLI/API 使用服务器的已查看状态，因此不一定与某个客户端的标记相同；`idle` 和 `done` 都表示可以接受输入。
 
+## Chief of Staff
+
+在 Regents 中，Chief of Staff 是工作区的保留智能体。只有你和 Chief of Staff 可以运行结构命令：`regents agent create`、`regents agent remove`、`regents agent add-from-library`，`regents channel create`、`rename` 和 `set-default`，以及 `regents wiki add`。Chief of Staff 不能被删除。当其他智能体的线程运行结构命令时，服务器会拒绝，并告诉该智能体去请 Chief of Staff 处理。
+
+服务器通过线程环境中的凭据（`REGENTS_THREAD_ID` 和 `REGENTS_THREAD_TOKEN`）识别线程。没有该凭据的命令来自你。这项检查用于防止误操作，它不是安全边界（not a security boundary）：所有智能体都以你的用户身份运行，可以直接在文件系统上编辑 `.regents/`。不要把它当作沙箱，也不要依赖它在智能体之间提供隔离。
+
+## 智能体库
+
+智能体库是 Regents 配置目录（`~/.config/regents/agents/`）中的全局智能体集合，不属于任何工作区。其文件格式与 `.regents/agents/` 中的智能体文件相同。`regents agent library list` 列出这些智能体，`regents agent add-from-library <name>` 把一个智能体复制到工作区。工作区保存的是副本，而不是引用：之后编辑智能体库不会改变这个副本。工作区中已有的名称会被拒绝。
+
+## 直接对话
+
+`regents agent open <name>` 打开与一个智能体的直接对话：它的 CLI 以完整的智能体定义（角色、模型、审批和隔离）在布局中的一个新窗格里运行，你直接与 CLI 对话。这个对话是线程索引中 `direct` 分组里的一个线程。它不占用 `max_active_threads` 的名额，从不在线程队列中等待，也不向任何频道写入内容。关闭它的窗格或退出 CLI 时，线程以 `done` 结束，并保留 CLI 会话。服务器重启或实时交接会停止 CLI：线程变为 `interrupted`，它的窗格不会带着 CLI 恢复，`regents thread resume <id>` 会以完整的智能体定义在布局中的一个新窗格里恢复 CLI 会话。
+
+## 固定线程
+
+线程以布局上方的弹出窗口打开。运行中线程的弹出窗口边框上的 `pin` 操作，或 `regents thread pin <id>`，会把线程作为普通窗格移入布局（放在当前聚焦窗格的右侧），并关闭弹出窗口。CLI 进程不会重启，线程保持不变：线程索引显示相同的 ID 和相同的状态，它继续占用 `max_active_threads` 的名额，回合结束时线程照常结束，它的窗格随之关闭。服务器重启或实时交接会停止 CLI：线程变为 `interrupted`，它的窗格以带有线程标签的 shell 回到布局中。这个 shell 只标记线程的位置，并不运行线程。`regents thread resume <id>` 会在后台的弹出窗口中恢复该线程，而不是在这个窗格中。要让线程再次显示在布局中，请再次固定它。
+
 ## 会话
 
 会话是一个持久的 Herdr 服务器命名空间。默认的 `herdr` 命令连接到默认会话。

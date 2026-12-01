@@ -265,6 +265,16 @@ mod tests {
             actual.remove("thread.open").as_deref(),
             Some("24743b6fd220acc48c6f23dd18c1f757d7cd978a55008e7c6dfa02cdcc387c58")
         );
+        // Regents (#19): the index resumes an interrupted thread.
+        assert_eq!(
+            actual.remove("thread.resume").as_deref(),
+            Some("56e770af64dcef1179edc663919512962813ac46b388b3197e34bccd8e3fff5a")
+        );
+        // Regents (#27): the popup of a running thread pins it in the layout.
+        assert_eq!(
+            actual.remove("thread.pin").as_deref(),
+            Some("b4e4e7cfb2045026fe7ad2f2f1e5b08fcec1565a7ae85595b2239193ec73b0a9")
+        );
         assert_eq!(
             actual.remove("popup.close").as_deref(),
             Some("776d774a3cfd2da2ce9d937ac58549e6022f0c265832c67c7dd9bf300955d304")

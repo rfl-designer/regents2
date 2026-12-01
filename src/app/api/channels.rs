@@ -1,5 +1,6 @@
 //! Channel commands (Regents): `channel.create`, `channel.rename`,
-//! `channel.post`, `channel.read` and `channel.open`. The store lives in
+//! `channel.post`, `channel.read` and `channel.open`, and `wiki.add` (#28),
+//! a structure command like `channel.create`. The store lives in
 //! `crate::regents::channel`; this module resolves the workspace folder, maps
 //! the store to the API, emits `channel.message_posted` and `channel.renamed`,
 //! keeps the unread channels and opens chat panes
@@ -7,15 +8,16 @@
 
 use crate::api::schema::{
     ChannelAuthorInfo, ChannelAuthorKind, ChannelCreateParams, ChannelMessageInfo,
-    ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams, ErrorBody,
-    EventData, EventEnvelope, EventKind, ResponseResult,
+    ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams,
+    ChannelSetDefaultParams, ErrorBody, EventData, EventEnvelope, EventKind, ResponseResult,
+    WikiAddParams,
 };
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::regents::channel::{
     self, Author, AuthorKind, ChannelError, ChannelView, Message, NewMessage, ReadRange,
 };
-use crate::regents::{agents, mention};
+use crate::regents::{agents, mention, wiki};
 
 use super::responses::{encode_error_body, encode_success};
 use super::workspace_folders::FolderWorkspaceError;
@@ -67,8 +69,99 @@ impl App {
         }
     }
 
+    pub(super) fn handle_channel_set_default(
+        &mut self,
+        id: String,
+        params: ChannelSetDefaultParams,
+    ) -> String {
+        match self.set_channel_default_agent(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    pub(super) fn handle_wiki_add(&mut self, id: String, params: WikiAddParams) -> String {
+        match self.add_wiki_source(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// Adds a source to the wiki (#28): a file is copied into `raw/`, a URL
+    /// becomes a pending source there. The ingestion is a later request to
+    /// the Chief of Staff.
+    fn add_wiki_source(&mut self, params: WikiAddParams) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "add a source to the wiki",
+        )?;
+        let wiki_dir = state_dir.join("wiki");
+        let url = wiki::is_url(params.source.trim()).then(|| params.source.trim().to_owned());
+        let added = match &url {
+            Some(url) => wiki::add_url(&wiki_dir, url),
+            None => wiki::add_file(&wiki_dir, std::path::Path::new(&params.source)),
+        };
+        let path = added.map_err(|err| {
+            let code = match err.kind() {
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound => {
+                    "invalid_wiki_source"
+                }
+                _ => "wiki_source_not_added",
+            };
+            error_body(code, format!("the source was not added to the wiki: {err}"))
+        })?;
+        Ok(ResponseResult::WikiSourceAdded {
+            workspace_id: self.public_workspace_id(index),
+            path: path.to_string_lossy().into_owned(),
+            url,
+        })
+    }
+
+    /// Sets or removes the default agent of a channel.
+    fn set_channel_default_agent(
+        &mut self,
+        params: ChannelSetDefaultParams,
+    ) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "change the default agent of a channel",
+        )?;
+        let channel = channel::open(&state_dir, &params.channel)?;
+        let agent = params
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = agent {
+            if !agents::list(&state_dir).iter().any(|a| a.name == name) {
+                return Err(error_body(
+                    "agent_not_found",
+                    format!("@{name} is not an agent of this workspace"),
+                ));
+            }
+        }
+        channel.set_default_agent(agent)?;
+        Ok(ResponseResult::ChannelDefaultAgentSet {
+            workspace_id: self.public_workspace_id(index),
+            channel: channel.name().to_owned(),
+            default_agent: agent.map(str::to_owned),
+        })
+    }
+
     fn create_channel(&mut self, params: ChannelCreateParams) -> Result<ResponseResult, ErrorBody> {
         let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "create a channel",
+        )?;
         let channel = channel::create(&state_dir, &params.channel)?;
         self.refresh_folder_channels();
         Ok(ResponseResult::ChannelCreated {
@@ -82,6 +175,12 @@ impl App {
     /// and `channel.renamed` tells the running chat views.
     fn rename_channel(&mut self, params: ChannelRenameParams) -> Result<ResponseResult, ErrorBody> {
         let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        self.require_structure_caller(
+            &state_dir,
+            params.thread_id.as_deref(),
+            params.thread_token.as_deref(),
+            "rename a channel",
+        )?;
         let folder_id = self.folder_id(index)?;
         let renamed = channel::rename(&state_dir, &params.channel, &params.new_name)?;
         let (from, to) = (params.channel, renamed.name().to_owned());
@@ -363,6 +462,17 @@ impl App {
             &agents,
             replied_agent.as_deref(),
         );
+        // A human message with no mention, valid or not, and no reply goes
+        // to the default agent of the channel; without one it is a record.
+        if posted.author.kind == AuthorKind::Human
+            && posted.reply_to.is_none()
+            && posted.mentions.is_empty()
+            && unknown.is_empty()
+        {
+            if let Some(name) = channel.default_agent() {
+                self.open_default_agent_thread(index, &state_dir, &posted, &agents, &name);
+            }
+        }
         let channel_name = posted.channel.clone();
         if !unknown.is_empty() {
             let names: Vec<String> = unknown.iter().map(|name| format!("@{name}")).collect();
@@ -454,6 +564,42 @@ impl App {
                 ),
             )),
         }
+    }
+
+    /// Structure commands accept only you (no thread credential) and the
+    /// threads of the Chief of Staff. ADR-0005: this prevents mistakes; it is
+    /// no security boundary, since every agent can edit `.regents/` directly.
+    pub(super) fn require_structure_caller(
+        &self,
+        state_dir: &std::path::Path,
+        thread_id: Option<&str>,
+        thread_token: Option<&str>,
+        action: &str,
+    ) -> Result<(), ErrorBody> {
+        fn present(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|value| !value.is_empty())
+        }
+        let author = self.post_author(state_dir, present(thread_id), present(thread_token))?;
+        if author.kind == AuthorKind::Human {
+            return Ok(());
+        }
+        let agents = agents::list(state_dir);
+        let chief = agents.iter().find(|agent| agent.reserved);
+        if chief.is_some_and(|chief| chief.name == author.id) {
+            return Ok(());
+        }
+        let chief = chief.map_or_else(
+            || "the Chief of Staff".to_owned(),
+            |chief| format!("the Chief of Staff (@{})", chief.name),
+        );
+        Err(error_body(
+            "structure_command_denied",
+            format!(
+                "@{} cannot {action}: only the human user and {chief} change the structure of the \
+                 workspace. Ask {chief} in a channel to do it.",
+                author.id
+            ),
+        ))
     }
 
     fn read_channel_messages(
@@ -651,6 +797,10 @@ mod tests {
             let path = self.base.join(name);
             std::fs::create_dir_all(&path).unwrap();
             let path = crate::platform::canonical_path(&path).unwrap();
+            // No default agent: a post of these tests starts no agent CLI.
+            let geral = path.join(".regents/channels/geral");
+            std::fs::create_dir_all(&geral).unwrap();
+            std::fs::write(geral.join("channel.toml"), "").unwrap();
             let response = self.app.handle_workspace_add(
                 "add".into(),
                 WorkspaceAddParams {

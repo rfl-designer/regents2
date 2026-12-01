@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::{App, SESSION_SAVE_DEBOUNCE};
 
-enum SessionSaveJob {
+pub(super) enum SessionSaveJob {
     Clear,
     Save {
         snapshot: crate::persist::SessionSnapshot,
@@ -37,7 +37,7 @@ impl App {
         }
     }
 
-    fn capture_session_save_job(&self) -> SessionSaveJob {
+    pub(super) fn capture_session_save_job(&self) -> SessionSaveJob {
         if self.state.workspaces.is_empty() {
             SessionSaveJob::Clear
         } else {
@@ -53,6 +53,7 @@ impl App {
                 &self.state.workspaces,
                 &self.state.channel_views,
             );
+            self.forget_layout_thread_clis_in_snapshot(&mut snapshot);
             let history = self.persist_pane_history.then(|| {
                 crate::persist::capture_history(
                     &snapshot,

@@ -45,6 +45,10 @@ impl HeadlessServer {
             }
         };
 
+        // A thread in a pane of the layout (#26, #27) does not move either:
+        // its CLI stops here and its thread stays interrupted, also when the
+        // handoff rolls back. The pane of a pinned thread moves as a shell.
+        self.app.release_layout_threads_for_handoff();
         // Only tab panes move to the new server. Background panes (Regents
         // threads) do not: after the commit their runtimes drop with the
         // other unlisted runtimes, which stops their CLI processes, and their

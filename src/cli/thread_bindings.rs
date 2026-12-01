@@ -1,7 +1,8 @@
-//! `regents thread` and `regents agent list` (Regents, ADR-0004). `thread
+//! `regents thread` and `regents agent list/create/remove/add-from-library/open` and
+//! `regents agent library list` (Regents, ADR-0004). `thread
 //! output` is no API command: it shows the recorded output of an ended
 //! thread, and the popup of an ended thread runs it. In the
-//! regents binary, `agent list` lists the agent definitions of the workspace;
+//! regents binary, `agent list/create/remove` manage the agent definitions of the workspace;
 //! the other `agent` commands stay herdr's commands for agent processes.
 
 use std::path::Path;
@@ -9,8 +10,9 @@ use std::path::Path;
 use clap::Command;
 
 use crate::api::schema::threads::{
-    AgentDefinitionListProjection, ThreadDecisionProjection, ThreadListProjection,
-    ThreadOpenProjection,
+    AgentDefinitionAddFromLibraryProjection, AgentDefinitionCreateProjection,
+    AgentDefinitionListProjection, AgentDefinitionRemoveProjection, ThreadDecisionProjection,
+    ThreadDirectOpenProjection, ThreadListProjection, ThreadOpenProjection,
 };
 use crate::api::schema::{Method, Request};
 
@@ -19,7 +21,7 @@ use super::projection::{self, Input, Leaf, ParseError};
 /// `thread output`: the command that the popup of an ended thread runs.
 pub(crate) const OUTPUT_COMMAND: &str = "output";
 
-const THREAD_LEAVES: [Leaf; 4] = [
+const THREAD_LEAVES: [Leaf; 7] = [
     Leaf {
         name: "list",
         about: "List the threads of the workspace",
@@ -28,11 +30,32 @@ const THREAD_LEAVES: [Leaf; 4] = [
         method: |matches| ThreadListProjection::from_matches(matches).map(Method::ThreadList),
     },
     Leaf {
+        name: "get",
+        about: "Show a thread and its delegation chain",
+        id: "cli:thread:get",
+        arguments: ThreadOpenProjection::arguments,
+        method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadGet),
+    },
+    Leaf {
         name: "open",
         about: "Open a thread as a popup over the layout",
         id: "cli:thread:open",
         arguments: ThreadOpenProjection::arguments,
         method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadOpen),
+    },
+    Leaf {
+        name: "pin",
+        about: "Move a running thread, with its process, into the layout as a pane",
+        id: "cli:thread:pin",
+        arguments: ThreadOpenProjection::arguments,
+        method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadPin),
+    },
+    Leaf {
+        name: "resume",
+        about: "Resume an interrupted thread with its saved CLI session",
+        id: "cli:thread:resume",
+        arguments: ThreadOpenProjection::arguments,
+        method: |matches| ThreadOpenProjection::from_matches(matches).map(Method::ThreadResume),
     },
     Leaf {
         name: "accept",
@@ -125,13 +148,85 @@ fn show_output(text: &str) -> std::io::Result<()> {
     result
 }
 
-const AGENT_LEAVES: [Leaf; 1] = [Leaf {
+pub(crate) fn agent_name() -> Input<String> {
+    Input::positional("name", 0, |slot, value| {
+        *slot = value.to_owned();
+        Ok(())
+    })
+    .value_name("NAME")
+}
+
+pub(crate) fn agent_cli() -> Input<String> {
+    Input::value("cli", "CLI", |slot, value| {
+        *slot = value.to_owned();
+        Ok(())
+    })
+    .required()
+    .help("Agent CLI: claude, codex or agy")
+}
+
+const AGENT_LEAVES: [Leaf; 5] = [
+    Leaf {
+        name: "list",
+        about: "List the agents of the workspace",
+        id: "cli:agent:list",
+        arguments: AgentDefinitionListProjection::arguments,
+        method: |matches| {
+            AgentDefinitionListProjection::from_matches(matches).map(Method::AgentDefinitionList)
+        },
+    },
+    Leaf {
+        name: "create",
+        about: "Create an agent of the workspace (you or the Chief of Staff only)",
+        id: "cli:agent:create",
+        arguments: AgentDefinitionCreateProjection::arguments,
+        method: |matches| {
+            AgentDefinitionCreateProjection::from_matches(matches)
+                .map(Method::AgentDefinitionCreate)
+        },
+    },
+    Leaf {
+        name: "remove",
+        about: "Remove an agent of the workspace; the Chief of Staff stays",
+        id: "cli:agent:remove",
+        arguments: AgentDefinitionRemoveProjection::arguments,
+        method: |matches| {
+            AgentDefinitionRemoveProjection::from_matches(matches)
+                .map(Method::AgentDefinitionRemove)
+        },
+    },
+    Leaf {
+        name: "add-from-library",
+        about:
+            "Copy an agent of the agent library into the workspace (you or the Chief of Staff only)",
+        id: "cli:agent:add-from-library",
+        arguments: AgentDefinitionAddFromLibraryProjection::arguments,
+        method: |matches| {
+            AgentDefinitionAddFromLibraryProjection::from_matches(matches)
+                .map(Method::AgentDefinitionAddFromLibrary)
+        },
+    },
+    Leaf {
+        name: "open",
+        about: "Open a direct conversation with an agent in a visible pane",
+        id: "cli:agent:open",
+        arguments: ThreadDirectOpenProjection::arguments,
+        method: |matches| {
+            ThreadDirectOpenProjection::from_matches(matches).map(Method::ThreadDirectOpen)
+        },
+    },
+];
+
+const LIBRARY_COMMAND: &str = "library";
+
+const LIBRARY_LEAVES: [Leaf; 1] = [Leaf {
     name: "list",
-    about: "List the agents of the workspace",
-    id: "cli:agent:list",
-    arguments: AgentDefinitionListProjection::arguments,
+    about: "List the agents of the agent library",
+    id: "cli:agent:library:list",
+    arguments: super::workspace_bindings::WorkspaceListProjection::arguments,
     method: |matches| {
-        AgentDefinitionListProjection::from_matches(matches).map(Method::AgentDefinitionList)
+        super::workspace_bindings::WorkspaceListProjection::from_matches(matches)
+            .map(Method::AgentDefinitionLibraryList)
     },
 }];
 
@@ -149,7 +244,10 @@ fn agent_command() -> Command {
 
 /// True for the `agent` commands that Regents replaces.
 pub(crate) fn is_regents_agent_command(args: &[String]) -> bool {
-    args.first().map(String::as_str) == Some("list")
+    matches!(
+        args.first().map(String::as_str),
+        Some("list" | "create" | "remove" | "add-from-library" | "open" | LIBRARY_COMMAND)
+    )
 }
 
 pub(crate) fn thread_request(args: &[String]) -> Result<Request, ParseError> {
@@ -167,11 +265,28 @@ pub(crate) fn thread_request(args: &[String]) -> Result<Request, ParseError> {
 }
 
 pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
+    if args.first().map(String::as_str) == Some(LIBRARY_COMMAND) {
+        // The group name is the whole command path, for the usage and errors.
+        let library = Command::new(format!("agent {LIBRARY_COMMAND}"))
+            .subcommands(LIBRARY_LEAVES.iter().map(Leaf::command));
+        return projection::group_request(library, &LIBRARY_LEAVES, &args[1..]);
+    }
     let cwd = std::env::current_dir().map_err(ParseError::Io)?;
-    with_folder_workspace(
+    let mut request = with_folder_workspace(
         projection::group_request(agent_command(), &AGENT_LEAVES, args)?,
         &cwd,
-    )
+    )?;
+    let (thread_id, thread_token) = match &mut request.method {
+        Method::AgentDefinitionCreate(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::AgentDefinitionRemove(params) => (&mut params.thread_id, &mut params.thread_token),
+        Method::AgentDefinitionAddFromLibrary(params) => {
+            (&mut params.thread_id, &mut params.thread_token)
+        }
+        _ => return Ok(request),
+    };
+    *thread_id = super::channel_bindings::env_value(crate::regents::THREAD_ID_ENV_VAR);
+    *thread_token = super::channel_bindings::env_value(crate::regents::THREAD_TOKEN_ENV_VAR);
+    Ok(request)
 }
 
 /// Without `--workspace`, the workspace is the folder that holds `cwd`, as
@@ -179,13 +294,20 @@ pub(crate) fn agent_request(args: &[String]) -> Result<Request, ParseError> {
 fn with_folder_workspace(mut request: Request, cwd: &Path) -> Result<Request, ParseError> {
     let workspace_id = match &mut request.method {
         Method::ThreadList(params) => &mut params.workspace_id,
-        Method::ThreadOpen(params) => &mut params.workspace_id,
+        Method::ThreadOpen(params)
+        | Method::ThreadGet(params)
+        | Method::ThreadResume(params)
+        | Method::ThreadPin(params) => &mut params.workspace_id,
         Method::ThreadAccept(params) | Method::ThreadFork(params) => &mut params.workspace_id,
         Method::AgentDefinitionList(params) => &mut params.workspace_id,
+        Method::AgentDefinitionCreate(params) => &mut params.workspace_id,
+        Method::AgentDefinitionRemove(params) => &mut params.workspace_id,
+        Method::AgentDefinitionAddFromLibrary(params) => &mut params.workspace_id,
+        Method::ThreadDirectOpen(params) => &mut params.workspace_id,
         _ => return Ok(request),
     };
     if workspace_id.is_none() {
-        *workspace_id = crate::regents::folder::folder_workspace_id(cwd);
+        *workspace_id = super::channel_bindings::cwd_workspace_id(cwd);
     }
     Ok(request)
 }

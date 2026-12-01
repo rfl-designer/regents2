@@ -319,19 +319,55 @@ pub enum ResponseResult {
         workspace_id: String,
         threads: Vec<super::threads::ThreadInfo>,
     },
+    /// `thread.get`: the thread and its delegation chain (#18), from the
+    /// thread that a human opened to `thread` itself.
+    ThreadInfo {
+        workspace_id: String,
+        thread: super::threads::ThreadInfo,
+        chain: Vec<super::threads::ThreadInfo>,
+    },
     AgentDefinitionList {
         workspace_id: String,
+        agents: Vec<super::threads::AgentDefinitionInfo>,
+    },
+    AgentDefinitionCreated {
+        workspace_id: String,
+        agent: super::threads::AgentDefinitionInfo,
+    },
+    AgentDefinitionRemoved {
+        workspace_id: String,
+        name: String,
+    },
+    /// The agents of the global agent library, outside every workspace.
+    AgentDefinitionLibraryList {
         agents: Vec<super::threads::AgentDefinitionInfo>,
     },
     ChannelCreated {
         workspace_id: String,
         channel: String,
     },
+    /// A source is in the wiki: `path` is relative to `.regents/wiki/`,
+    /// for example `raw/notas.pdf`. `url` is present for a pending URL
+    /// source.
+    WikiSourceAdded {
+        workspace_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// The channel `from` is now `channel`, with the same history.
     ChannelRenamed {
         workspace_id: String,
         from: String,
         channel: String,
+    },
+    /// The default agent of a channel changed. `default_agent` is absent
+    /// when the channel now has none.
+    ChannelDefaultAgentSet {
+        workspace_id: String,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_agent: Option<String>,
     },
     /// The chat pane of a channel has focus. `opened` is false when the
     /// channel was already open in the workspace layout.

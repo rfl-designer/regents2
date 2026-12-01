@@ -277,6 +277,7 @@ pub(super) fn snapshot_with_completions(
         commands: app.client_shell_command_manifest(),
         workspace_add_command: app.workspace_add_command(),
         thread_popup: app.popup_shows_thread(),
+        popup_thread: app.popup_thread(),
     };
     (shell, completions)
 }

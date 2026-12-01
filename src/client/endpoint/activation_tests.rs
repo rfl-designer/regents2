@@ -69,6 +69,7 @@ fn test_snapshot(boot_id: &str, revision: u64) -> crate::protocol::ClientShellSn
         commands: Vec::new(),
         workspace_add_command: None,
         thread_popup: false,
+        popup_thread: None,
     }
 }
 
@@ -442,6 +443,7 @@ fn activation_requires_an_exact_snapshot_surface_revision_pair() {
         commands: Vec::new(),
         workspace_add_command: None,
         thread_popup: false,
+        popup_thread: None,
     };
     assert_eq!(
         activation.receive_snapshot(&target, 7, &snapshot),
