@@ -22,17 +22,20 @@ mod pending;
 
 use std::path::{Path, PathBuf};
 
-use crate::api::schema::{EventData, EventEnvelope, EventKind};
+use crate::api::schema::{EventData, EventEnvelope, EventKind, WikiLintProblem};
 use crate::app::actions::PaneStateUpdate;
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::pane::{PaneLaunchEnv, PaneState};
 use crate::regents::adapter;
 use crate::regents::agents::{self, AgentCli, AgentDefinition, Isolation};
-use crate::regents::channel::{self, AuthorKind, Capture, Channel, Message, ReadRange};
+use crate::regents::channel::{
+    self, Author, AuthorKind, Capture, Channel, Message, NewMessage, ReadRange,
+};
 use crate::regents::threads::{
     self, Admission, NewThread, ThreadOrigin, ThreadProgress, ThreadRecord, ThreadState, ThreadStep,
 };
+use crate::regents::wiki;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 
 use crate::regents::{THREAD_ID_ENV_VAR, THREAD_TOKEN_ENV_VAR, WORKSPACE_ID_ENV_VAR};
@@ -47,6 +50,8 @@ const OUTPUT_LINES: usize = 1000;
 const SERVER_HANDOFF: &str = "the server handed off to a new process";
 const SERVER_RESTARTED: &str = "the server that ran it stopped";
 const WORKSPACE_CLOSED: &str = "the workspace closed";
+/// The channel of a wiki lint report without a channel of its own (#29).
+pub(crate) const LINT_CHANNEL: &str = "geral";
 /// Most queued threads that one drain takes: each step starts a thread or
 /// ends one that cannot start, and the next admission point goes on.
 const MAX_DRAIN_STEPS: usize = 64;
@@ -81,6 +86,9 @@ pub(crate) struct RunningThread {
     /// Pinned (#27): its pane moved from the background into the layout.
     /// The thread ends as before, and its pane then closes.
     pinned: bool,
+    /// `wiki::fingerprint` at the start of a thread of the Chief of Staff:
+    /// a different one at its end runs the wiki lint (#29).
+    wiki_before: Option<u64>,
 }
 
 impl RunningThread {
@@ -506,6 +514,10 @@ impl App {
             (WORKSPACE_ID_ENV_VAR.to_owned(), workspace_stable_id),
         ];
         let title = Some(format!("@{} · {}", thread.agent, thread.id));
+        let wiki_before = agents::list(state_dir)
+            .iter()
+            .any(|agent| agent.reserved && agent.name == thread.agent)
+            .then(|| wiki::fingerprint(&state_dir.join("wiki")));
         let launched = if direct {
             self.spawn_layout_pane(ws_idx, cwd, argv, env, title)
         } else {
@@ -531,6 +543,7 @@ impl App {
                         decision_turn: false,
                         direct,
                         pinned: false,
+                        wiki_before,
                     },
                 );
                 Ok(pane_id)
@@ -1083,6 +1096,52 @@ impl App {
         }
     }
 
+    /// Runs the wiki lint (#29). With problems, it posts the report in
+    /// `channel_name` as a system message that mentions the Chief of Staff,
+    /// and that mention opens a thread of the Chief of Staff. A report from
+    /// `origin_thread_id` is a post of its delegation chain, so a chain of
+    /// reports stops at `max_delegation_depth` (#18). The result is the
+    /// problems and the ID of the report.
+    pub(crate) fn lint_wiki(
+        &mut self,
+        state_dir: &Path,
+        channel_name: &str,
+        origin_thread_id: Option<&str>,
+    ) -> Result<(Vec<WikiLintProblem>, Option<u64>), String> {
+        let problems = wiki::lint(&state_dir.join("wiki")).map_err(|err| err.to_string())?;
+        if problems.is_empty() {
+            return Ok((problems, None));
+        }
+        let agents = agents::list(state_dir);
+        let chief = agents
+            .iter()
+            .find(|agent| agent.reserved)
+            .map_or("chief", |agent| agent.name.as_str());
+        let body = wiki::lint_report(chief, &problems);
+        let mentions =
+            crate::regents::mention::resolve(&body, agents.iter().map(|agent| agent.name.as_str()));
+        let message = channel::open(state_dir, channel_name)
+            .and_then(|channel| {
+                channel.post(
+                    NewMessage {
+                        author: Author::system(),
+                        body,
+                        reply_to: None,
+                        origin_thread_id: origin_thread_id.map(str::to_owned),
+                        mentions,
+                    },
+                    time::OffsetDateTime::now_utc(),
+                )
+            })
+            .map_err(|err| err.to_string())?;
+        let id = message.id;
+        if let Some(ws_idx) = self.folder_workspace_index(state_dir) {
+            self.announce_channel_message(ws_idx, message.clone());
+            self.open_mention_threads(ws_idx, state_dir, &message, &agents, None);
+        }
+        Ok((problems, Some(id)))
+    }
+
     /// Handles the exit of a background pane process. True when the pane was
     /// a thread: a running thread ends, and the exit of an ended thread is
     /// expected.
@@ -1276,6 +1335,41 @@ impl App {
             }
         }
         self.end_pending_mention(&thread.state_dir, &thread.thread_id);
+        let wiki_now = thread
+            .wiki_before
+            .map(|before| (before, wiki::fingerprint(&thread.state_dir.join("wiki"))));
+        if let Some((before, now)) = wiki_now.filter(|(before, now)| before != now) {
+            // Another running channel thread of the Chief of Staff lints at its
+            // end, so the change gives one report and not two. A direct
+            // conversation stays open until its pane closes (or ends in a
+            // handoff without linting), so never defer a lint to one.
+            if let Some(other) = self.running_threads.values_mut().find(|other| {
+                !other.direct && other.state_dir == thread.state_dir && other.wiki_before.is_some()
+            }) {
+                other.wiki_before = Some(before);
+            } else {
+                // A thread without a channel (a direct conversation) reports in `#geral`.
+                let channel = thread.channel.as_deref().unwrap_or(LINT_CHANNEL);
+                match self.lint_wiki(&thread.state_dir, channel, Some(&thread.thread_id)) {
+                    Ok(_) => {
+                        // Any open direct conversation with the Chief of Staff saw
+                        // the wiki before this change; advance its baseline so
+                        // closing its pane later does not repeat a lint already run.
+                        for other in self.running_threads.values_mut() {
+                            if other.direct
+                                && other.state_dir == thread.state_dir
+                                && other.wiki_before.is_some()
+                            {
+                                other.wiki_before = Some(now);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(thread = %thread.thread_id, %err, "cannot lint the wiki");
+                    }
+                }
+            }
+        }
         // The slot is free.
         self.drain_thread_queue(&thread.state_dir);
     }
@@ -1913,6 +2007,7 @@ impl App {
                     decision_turn: false,
                     direct: false,
                     pinned: false,
+                    wiki_before: None,
                 },
             );
         }

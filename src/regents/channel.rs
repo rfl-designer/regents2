@@ -83,6 +83,16 @@ pub(crate) struct Author {
     pub(crate) id: String,
 }
 
+impl Author {
+    /// The Regents itself, the author of system messages.
+    pub(crate) fn system() -> Self {
+        Self {
+            kind: AuthorKind::System,
+            id: SYSTEM_AUTHOR.into(),
+        }
+    }
+}
+
 /// A message to post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewMessage {
@@ -353,10 +363,7 @@ impl Channel {
     ) -> Result<Message, ChannelError> {
         self.post(
             NewMessage {
-                author: Author {
-                    kind: AuthorKind::System,
-                    id: SYSTEM_AUTHOR.into(),
-                },
+                author: Author::system(),
                 body,
                 reply_to: None,
                 origin_thread_id: thread_id,

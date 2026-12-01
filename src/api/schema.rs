@@ -176,6 +176,7 @@ operations::define_operations! {
     AgentDefinitionLibraryList(EmptyParams) => "agent.definition.library.list", false, false;
     AgentDefinitionAddFromLibrary(AgentDefinitionAddFromLibraryParams) => "agent.definition.add_from_library", false, false;
     WikiAdd(WikiAddParams) => "wiki.add", false, false;
+    WikiLint(WikiLintParams) => "wiki.lint", false, false;
 }
 
 #[cfg(test)]

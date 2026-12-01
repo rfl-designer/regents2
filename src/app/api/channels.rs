@@ -1,6 +1,6 @@
 //! Channel commands (Regents): `channel.create`, `channel.rename`,
-//! `channel.post`, `channel.read` and `channel.open`, and `wiki.add` (#28),
-//! a structure command like `channel.create`. The store lives in
+//! `channel.post`, `channel.read` and `channel.open`, `wiki.add` (#28),
+//! a structure command like `channel.create`, and `wiki.lint` (#29). The store lives in
 //! `crate::regents::channel`; this module resolves the workspace folder, maps
 //! the store to the API, emits `channel.message_posted` and `channel.renamed`,
 //! keeps the unread channels and opens chat panes
@@ -10,7 +10,7 @@ use crate::api::schema::{
     ChannelAuthorInfo, ChannelAuthorKind, ChannelCreateParams, ChannelMessageInfo,
     ChannelOpenParams, ChannelPostParams, ChannelReadParams, ChannelRenameParams,
     ChannelSetDefaultParams, ErrorBody, EventData, EventEnvelope, EventKind, ResponseResult,
-    WikiAddParams,
+    WikiAddParams, WikiLintParams,
 };
 use crate::app::App;
 use crate::layout::PaneId;
@@ -117,6 +117,53 @@ impl App {
             workspace_id: self.public_workspace_id(index),
             path: path.to_string_lossy().into_owned(),
             url,
+        })
+    }
+
+    pub(super) fn handle_wiki_lint(&mut self, id: String, params: WikiLintParams) -> String {
+        match self.lint_wiki_request(params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    }
+
+    /// The wiki lint on request (#29): the report goes to `#geral`. From a
+    /// thread, with its credential, the report is a post of that thread.
+    fn lint_wiki_request(&mut self, params: WikiLintParams) -> Result<ResponseResult, ErrorBody> {
+        let (index, state_dir) = self.folder_state_dir(params.workspace_id)?;
+        let present = |value: Option<String>| {
+            value
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let thread_id = present(params.thread_id);
+        let author = self.post_author(
+            &state_dir,
+            thread_id.as_deref(),
+            present(params.thread_token).as_deref(),
+        )?;
+        // The Chief of Staff that lints its own work fixes the problems
+        // itself: a report would open a second thread of it.
+        let by_chief = author.kind == AuthorKind::Agent
+            && agents::list(&state_dir)
+                .iter()
+                .any(|agent| agent.reserved && agent.name == author.id);
+        let (problems, message_id) = if by_chief {
+            wiki::lint(&state_dir.join("wiki"))
+                .map(|problems| (problems, None))
+                .map_err(|err| err.to_string())
+        } else {
+            self.lint_wiki(
+                &state_dir,
+                crate::app::threads::LINT_CHANNEL,
+                thread_id.as_deref(),
+            )
+        }
+        .map_err(|err| error_body("wiki_lint_failed", format!("the wiki lint failed: {err}")))?;
+        Ok(ResponseResult::WikiLinted {
+            workspace_id: self.public_workspace_id(index),
+            problems,
+            message_id,
         })
     }
 
