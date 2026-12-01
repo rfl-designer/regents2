@@ -390,3 +390,58 @@ fn wiki_lint_from_a_chief_thread_returns_the_problems_and_posts_nothing() {
         > 1));
     assert_eq!(lint_reports(&sandbox), Vec::<Value>::new());
 }
+
+// A direct conversation with the Chief of Staff stays open until its pane
+// closes, so a channel thread that changed the wiki must lint right away
+// instead of deferring to the direct conversation, and closing the direct
+// conversation afterwards must not repeat the report.
+#[test]
+fn a_direct_chief_conversation_does_not_delay_or_duplicate_wiki_lint() {
+    let sandbox = Sandbox::new();
+    let fake = FakeChief::install(&sandbox);
+    let _server = sandbox.start_server_with_env(&[fake.path_env()]);
+    let folder = add_workspace(&sandbox, "projeto");
+    // t1 is the direct conversation: it stays open until its pane closes.
+    fake.edit("t1", "sleep 60\n");
+    // t2 is the channel thread that changes the wiki.
+    fake.edit("t2", "printf '# Nova\\n' > .regents/wiki/nova.md\n");
+
+    let opened = sandbox.cli_in(&folder, &["agent", "open", "chief"]);
+    assert_eq!(opened["type"], "thread_info", "{opened}");
+    let direct = &opened["thread"];
+    assert_eq!(direct["id"], "t1", "{direct}");
+    let direct_pane = direct["pane_id"].as_str().unwrap();
+
+    sandbox.cli(&[
+        "channel", "post", "geral", "@chief", "escreva", "a", "página",
+    ]);
+
+    // While t1 is still open, t2 ends, lints the wiki, and opens t3.
+    let linted_while_direct_open = wait_until(Duration::from_secs(20), || {
+        let all = threads(&sandbox);
+        all.len() == 3
+            && all
+                .iter()
+                .any(|t| t["id"] == "t1" && t["state"] == "active")
+            && all.iter().any(|t| t["id"] == "t2" && t["state"] == "done")
+            && all.iter().any(|t| t["id"] == "t3" && t["state"] == "done")
+    });
+    assert!(
+        linted_while_direct_open,
+        "lint did not run while direct conversation was open: {:?}",
+        threads(&sandbox)
+    );
+    let reports = lint_reports(&sandbox);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["origin_thread_id"], "t2", "{reports:?}");
+
+    // Closing the direct conversation afterwards must not post a second report.
+    sandbox.api("pane.close", serde_json::json!({"pane_id": direct_pane}));
+    wait_for_ended_threads(&sandbox, 3);
+    assert!(!wait_until(Duration::from_millis(500), || lint_reports(
+        &sandbox
+    )
+    .len()
+        > 1));
+    assert_eq!(threads(&sandbox).len(), 3);
+}

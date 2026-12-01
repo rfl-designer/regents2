@@ -1335,25 +1335,38 @@ impl App {
             }
         }
         self.end_pending_mention(&thread.state_dir, &thread.thread_id);
-        if let Some(before) = thread
+        let wiki_now = thread
             .wiki_before
-            .filter(|before| *before != wiki::fingerprint(&thread.state_dir.join("wiki")))
-        {
-            // Another running thread of the Chief of Staff lints at its end,
-            // so the change gives one report and not two.
-            if let Some(other) = self
-                .running_threads
-                .values_mut()
-                .find(|other| other.state_dir == thread.state_dir && other.wiki_before.is_some())
-            {
+            .map(|before| (before, wiki::fingerprint(&thread.state_dir.join("wiki"))));
+        if let Some((before, now)) = wiki_now.filter(|(before, now)| before != now) {
+            // Another running channel thread of the Chief of Staff lints at its
+            // end, so the change gives one report and not two. A direct
+            // conversation stays open until its pane closes (or ends in a
+            // handoff without linting), so never defer a lint to one.
+            if let Some(other) = self.running_threads.values_mut().find(|other| {
+                !other.direct && other.state_dir == thread.state_dir && other.wiki_before.is_some()
+            }) {
                 other.wiki_before = Some(before);
             } else {
                 // A thread without a channel (a direct conversation) reports in `#geral`.
                 let channel = thread.channel.as_deref().unwrap_or(LINT_CHANNEL);
-                if let Err(err) =
-                    self.lint_wiki(&thread.state_dir, channel, Some(&thread.thread_id))
-                {
-                    tracing::warn!(thread = %thread.thread_id, %err, "cannot lint the wiki");
+                match self.lint_wiki(&thread.state_dir, channel, Some(&thread.thread_id)) {
+                    Ok(_) => {
+                        // Any open direct conversation with the Chief of Staff saw
+                        // the wiki before this change; advance its baseline so
+                        // closing its pane later does not repeat a lint already run.
+                        for other in self.running_threads.values_mut() {
+                            if other.direct
+                                && other.state_dir == thread.state_dir
+                                && other.wiki_before.is_some()
+                            {
+                                other.wiki_before = Some(now);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(thread = %thread.thread_id, %err, "cannot lint the wiki");
+                    }
                 }
             }
         }
